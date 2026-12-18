@@ -2,6 +2,49 @@ package m68k
 
 import "testing"
 
+// TestBitRegisterCycles checks the static #imm,Dn forms, which take 2
+// clocks less for a bit number below 16 (BTST does not), and BTST Dn,#imm.
+// The values are those of the SST corpus; M68000 User's Manual Table 8-8
+// gives the maximums and 8 for BTST Dn,#imm.
+func TestBitRegisterCycles(t *testing.T) {
+	tests := []struct {
+		name string
+		code []uint16
+		want int
+	}{
+		{"BCHG #0,D0", []uint16{0x0840, 0}, 10},
+		{"BCHG #15,D0", []uint16{0x0840, 15}, 10},
+		{"BCHG #16,D0", []uint16{0x0840, 16}, 12},
+		{"BCHG #31,D0", []uint16{0x0840, 31}, 12},
+		{"BCLR #0,D0", []uint16{0x0880, 0}, 12},
+		{"BCLR #15,D0", []uint16{0x0880, 15}, 12},
+		{"BCLR #16,D0", []uint16{0x0880, 16}, 14},
+		{"BCLR #31,D0", []uint16{0x0880, 31}, 14},
+		{"BSET #0,D0", []uint16{0x08C0, 0}, 10},
+		{"BSET #15,D0", []uint16{0x08C0, 15}, 10},
+		{"BSET #16,D0", []uint16{0x08C0, 16}, 12},
+		{"BSET #31,D0", []uint16{0x08C0, 31}, 12},
+		{"BTST #0,D0", []uint16{0x0800, 0}, 10},
+		{"BTST #31,D0", []uint16{0x0800, 31}, 10},
+		{"BTST #47,D0 (bit 15)", []uint16{0x0800, 47}, 10},
+		{"BCHG #47,D0 (bit 15)", []uint16{0x0840, 47}, 10},
+		{"BTST D1,#imm", []uint16{0x033C, 0x0005}, 10},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bus := &testBus{}
+			for i, w := range tt.code {
+				bus.Write16(0x1000+uint32(i)*2, w)
+			}
+			cpu := &CPU{bus: bus}
+			cpu.SetState(Registers{PC: 0x1000, SR: 0x2700, SSP: 0x10000, D: [8]uint32{0x12345678, 3}})
+			if got := cpu.Step(); got != tt.want {
+				t.Errorf("cycles = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestBTST(t *testing.T) {
 	tests := []struct {
 		name string
@@ -42,16 +85,14 @@ func TestBTST(t *testing.T) {
 				RAM: [][2]uint32{{11132656, 5}, {11132657, 60}, {11132658, 90}, {11132659, 242}, {11132660, 214}, {11132661, 128}, {11132662, 105}, {11132663, 131}},
 			},
 			want: cpuState{
-				D:   [8]uint32{3437135205, 285366979, 1082831774, 3764772155, 1611330715, 896167455, 334523576, 2837236113},
-				A:   [7]uint32{817191152, 1057135609, 56802253, 1273955084, 554115357, 2546653039, 3999752289},
-				PC:  11132664,
-				SR:  33032,
-				USP: 16183904,
-				SSP: 14538846,
-				RAM: [][2]uint32{{11132656, 5}, {11132657, 60}, {11132658, 90}, {11132659, 242}, {11132660, 214}, {11132661, 128}, {11132662, 105}, {11132663, 131}},
-				// PRM says 4 + 4(#imm EA) = 8 cycles, but hardware-verified
-				// tests (SingleStepTests/m68000) show 10. We use the PRM value.
-				// Cycles: 10,
+				D:      [8]uint32{3437135205, 285366979, 1082831774, 3764772155, 1611330715, 896167455, 334523576, 2837236113},
+				A:      [7]uint32{817191152, 1057135609, 56802253, 1273955084, 554115357, 2546653039, 3999752289},
+				PC:     11132664,
+				SR:     33032,
+				USP:    16183904,
+				SSP:    14538846,
+				RAM:    [][2]uint32{{11132656, 5}, {11132657, 60}, {11132658, 90}, {11132659, 242}, {11132660, 214}, {11132661, 128}, {11132662, 105}, {11132663, 131}},
+				Cycles: 10,
 			},
 		},
 		{

@@ -18,14 +18,6 @@ var sstSkip = map[string]string{
 	// The corpus is known not to be fully correct for these two.
 	"TAS.json":   "corpus not fully correct for TAS",
 	"TRAPV.json": "corpus not fully correct for TRAPV",
-
-	// Cycle count approximations (see README Design Notes):
-	// Bit manipulation #imm,Dn timing: PRM values are 2 cycles off from
-	// hardware-verified results for all four instructions.
-	"BTST.json": "cycle approximation: BTST #imm,Dn 8 vs hardware 10",
-	"BCHG.json": "cycle approximation: BCHG #imm,Dn 12 vs hardware 10",
-	"BCLR.json": "cycle approximation: BCLR #imm,Dn 14 vs hardware 12",
-	"BSET.json": "cycle approximation: BSET #imm,Dn 12 vs hardware 10",
 }
 
 type sstJSONState struct {

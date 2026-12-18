@@ -61,6 +61,12 @@ func makeBTSTdyn(dn, mode, reg uint16) opFunc {
 	}
 	read := makeEARead(mode, reg)
 	eaBase, _ := eaFetchConst(mode, reg)
+	// BTST Dn,#imm takes 10 clocks in the SST corpus; Table 8-8 gives
+	// 4 + EA (8).
+	base := uint64(4)
+	if mode == 7 && reg == 4 {
+		base = 6
+	}
 	return func(c *CPU) {
 		bitNum := c.reg.D[dn] & 7
 		val := read(c, sizeByte)
@@ -69,7 +75,7 @@ func makeBTSTdyn(dn, mode, reg uint16) opFunc {
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.cycles += 4 + eaBase
+		c.cycles += base + eaBase
 	}
 }
 
@@ -176,7 +182,13 @@ func makeBCHGstatic(mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] ^= mask
-			c.cycles += 12
+			// Table 8-8 gives 12 as a maximum; the SST corpus has 10 for
+			// a bit number below 16, as for the dynamic form.
+			if bitNum < 16 {
+				c.cycles += 10
+			} else {
+				c.cycles += 12
+			}
 		}
 	}
 	addr := makeEAMemAddr(mode, reg)
@@ -273,7 +285,13 @@ func makeBCLRstatic(mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] &^= mask
-			c.cycles += 14
+			// Table 8-8 gives 14 as a maximum; the SST corpus has 12 for
+			// a bit number below 16, as for the dynamic form.
+			if bitNum < 16 {
+				c.cycles += 12
+			} else {
+				c.cycles += 14
+			}
 		}
 	}
 	addr := makeEAMemAddr(mode, reg)
@@ -370,7 +388,13 @@ func makeBSETstatic(mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] |= mask
-			c.cycles += 12
+			// Table 8-8 gives 12 as a maximum; the SST corpus has 10 for
+			// a bit number below 16, as for the dynamic form.
+			if bitNum < 16 {
+				c.cycles += 10
+			} else {
+				c.cycles += 12
+			}
 		}
 	}
 	addr := makeEAMemAddr(mode, reg)

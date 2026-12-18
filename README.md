@@ -176,13 +176,14 @@ is non-maskable.
 
 ## Design Notes
 
-- **Cycle counts** are per-instruction accurate for most instructions, using
-  addressing-mode-specific timing from the Motorola PRM. Known approximations:
-  - Bit manipulation immediate-to-data-register (`BTST/BCHG/BCLR/BSET #imm,Dn`)
-    timing uses PRM values that are 2 cycles off from hardware-verified results
-    ([SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)):
-    BTST 8 vs 10, BCHG 12 vs 10, BCLR 14 vs 12, BSET 12 vs 10.
-  - The EA addressing mode cost is included for all instructions.
+- **Cycle counts** are per-instruction, using addressing-mode-specific timing
+  from the Motorola manuals with the EA cost included for all instructions.
+  Where the manual gives only a maximum or differs from the SST corpus, the
+  corpus is followed (the items below).
+- **Bit manipulation** on a data register takes 2 clocks less for a bit number
+  below 16, for the static (`#imm,Dn`) forms as well as the dynamic ones
+  (Table 8-8 gives the maximums). `BTST Dn,#imm` takes 10 clocks (Table 8-8
+  gives 8).
 - **Multiply** timing is 38 + 2n clocks plus the EA time (MC68000 User's
   Manual Table 8-4): n is the number of 1 bits in the source for MULU, and the
   number of 10 or 01 bit pairs in the source with a 0 appended below its LSB
@@ -234,18 +235,14 @@ Run a single instruction file:
 go test -v -run TestSSTRunner/ABCD.json -sstpath ~/path/to/m68000/v1
 ```
 
-Include known-failure files (cycle approximations, TAS, TRAPV):
+Include the skipped files (TAS, TRAPV):
 
 ```
 go test -v -run TestSSTRunner -sstpath ~/path/to/m68000/v1 -sststrict
 ```
 
-The runner skips 6 files:
-
-| File | Reason |
-|---|---|
-| BTST, BCHG, BCLR, BSET | `#imm,Dn` cycle timing 2 off from hardware |
-| TAS, TRAPV | Corpus not fully correct for these instructions |
+The runner skips TAS and TRAPV: the corpus is known not to be fully correct
+for these instructions.
 
 Tests that trigger address errors on odd addresses are auto-skipped at the
 individual test level (the emulator halts rather than pushing an exception
