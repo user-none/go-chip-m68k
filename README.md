@@ -213,9 +213,11 @@ is non-maskable.
 
 ## Testing
 
-The test suite contains ~2,000 hand-picked tests built from the hardware-verified
-MC68000 reference data at
-[SingleStepTests/m68000](https://github.com/SingleStepTests/m68000). Coverage
+The test suite contains ~2,000 hand-picked tests built from the MC68000
+reference corpus at
+[SingleStepTests/m68000](https://github.com/SingleStepTests/m68000). The
+corpus is generated from a microcode-level model of the 68000, not measured
+on hardware, and is checked as correct except for TAS and TRAPV. Coverage
 spans all 127 instructions with 14 test cases each (5 hand-picked + 9
 algorithmically selected from the JSON corpus), validating register results,
 memory writes, flag calculations, cycle counts, and addressing mode behavior.
