@@ -15,13 +15,12 @@ var sstStrict = flag.Bool("sststrict", false, "run all SST tests including known
 // sstSkip lists JSON files that fail due to documented design choices.
 // Remove entries as features are implemented to re-enable those tests.
 var sstSkip = map[string]string{
-	"TAS.json":   "TAS is not fully modeled",
-	"TRAPV.json": "TRAPV is not fully modeled",
+	// The corpus is known not to be fully correct for these two.
+	"TAS.json":   "corpus not fully correct for TAS",
+	"TRAPV.json": "corpus not fully correct for TRAPV",
 
 	// Cycle count approximations (see README Design Notes):
-	// Multiply/divide use flat worst-case values instead of operand-dependent timing.
-	"MULU.json": "cycle approximation: flat worst-case 70 (real 38-70)",
-	"MULS.json": "cycle approximation: flat worst-case 70 (real 38-70)",
+	// Divide uses flat worst-case values instead of operand-dependent timing.
 	"DIVU.json": "cycle approximation: flat worst-case 140 (real 76-140)",
 	"DIVS.json": "cycle approximation: flat worst-case 158 (real 120-158)",
 

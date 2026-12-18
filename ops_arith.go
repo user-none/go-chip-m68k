@@ -1,5 +1,7 @@
 package m68k
 
+import "math/bits"
+
 func init() {
 	registerADD()
 	registerADDA()
@@ -869,19 +871,27 @@ func registerMULU() {
 	}
 }
 
+// mulCycles returns the MULU/MULS execution time, 38 + 2n clocks (M68000
+// User's Manual Table 8-4 note). For MULU n is the number of 1 bits in
+// the source; for MULS it is the number of 10 or 01 bit pairs in the
+// source with a 0 appended below its LSB.
+func mulCycles(src uint16, signed bool) uint64 {
+	if signed {
+		src ^= src << 1
+	}
+	return 38 + 2*uint64(bits.OnesCount16(src))
+}
+
 func makeMULU(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		s := read(c, sizeWord)
 		d := c.reg.D[dn] & 0xFFFF
 		result := s * d
 		c.reg.D[dn] = result
 		c.setFlagsLogical(result, sizeLong)
-		c.cycles += 70 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
+		c.cycles += mulCycles(uint16(s), false) + eaBase
 	}
 }
 
@@ -906,17 +916,15 @@ func registerMULS() {
 
 func makeMULS(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
-		s := int32(int16(read(c, sizeWord)))
+		src := uint16(read(c, sizeWord))
+		s := int32(int16(src))
 		d := int32(int16(c.reg.D[dn] & 0xFFFF))
 		result := uint32(s * d)
 		c.reg.D[dn] = result
 		c.setFlagsLogical(result, sizeLong)
-		c.cycles += 70 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
+		c.cycles += mulCycles(src, true) + eaBase
 	}
 }
 

@@ -178,9 +178,8 @@ is non-maskable.
 
 - **Cycle counts** are per-instruction accurate for most instructions, using
   addressing-mode-specific timing from the Motorola PRM. Known approximations:
-  - Multiply and divide use flat worst-case values instead of calculating timing
-    from the operand bit patterns: MULU (70 cycles, real range 38-70), MULS (70,
-    range 38-70), DIVU (140, range 76-140), DIVS (158, range 120-158).
+  - Divide uses flat worst-case values instead of calculating timing from the
+    operands: DIVU (140, range 76-140), DIVS (158, range 120-158).
   - CHK exception processing uses a fixed 34-cycle cost (the standard exception
     overhead) rather than the instruction-specific timing which varies by
     addressing mode and trap condition.
@@ -189,6 +188,10 @@ is non-maskable.
     ([SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)):
     BTST 8 vs 10, BCHG 12 vs 10, BCLR 14 vs 12, BSET 12 vs 10.
   - The EA addressing mode cost is included for all instructions.
+- **Multiply** timing is 38 + 2n clocks plus the EA time (MC68000 User's
+  Manual Table 8-4): n is the number of 1 bits in the source for MULU, and the
+  number of 10 or 01 bit pairs in the source with a 0 appended below its LSB
+  for MULS.
 - **Opcode dispatch** uses a 64K-entry lookup table indexed by the first
   instruction word for constant-time decode.
 - **Address errors** on word/long access to odd addresses halt the CPU rather
@@ -205,7 +208,7 @@ MC68000 reference data at
 spans all 127 instructions with 14 test cases each (5 hand-picked + 9
 algorithmically selected from the JSON corpus), validating register results,
 memory writes, flag calculations, cycle counts, and addressing mode behavior.
-Cycle counts for multiply, divide, and CHK are excluded from these test
+Cycle counts for divide and CHK are excluded from these test
 assertions because those instructions use documented worst-case approximations
 (see Design Notes above).
 
