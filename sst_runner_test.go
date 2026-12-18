@@ -19,10 +19,6 @@ var sstSkip = map[string]string{
 	"TAS.json":   "corpus not fully correct for TAS",
 	"TRAPV.json": "corpus not fully correct for TRAPV",
 
-	// CHK without a trap sets Z when the value equals the bound; the corpus
-	// clears it.
-	"CHK.json": "Z flag after CHK without a trap",
-
 	// Cycle count approximations (see README Design Notes):
 	// Bit manipulation #imm,Dn timing: PRM values are 2 cycles off from
 	// hardware-verified results for all four instructions.

@@ -11719,6 +11719,34 @@ func TestEXT_L(t *testing.T) {
 	}
 }
 
+// TestCHKNoTrapFlags checks that CHK without a trap clears N, Z, V and C
+// and keeps X, as in every SST corpus case, including a value equal to the
+// bound.
+func TestCHKNoTrapFlags(t *testing.T) {
+	tests := []struct {
+		name       string
+		val, bound uint32
+	}{
+		{"value equals bound", 5, 5},
+		{"value below bound", 3, 7},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bus := &testBus{}
+			bus.Write16(0x1000, 0x4181) // CHK D1,D0
+			cpu := &CPU{bus: bus}
+			cpu.SetState(Registers{PC: 0x1000, SR: 0x271F, SSP: 0x10000, D: [8]uint32{tt.val, tt.bound}})
+			cpu.Step()
+			if pc := cpu.Registers().PC; pc != 0x1002 {
+				t.Fatalf("PC = 0x%06X, want 0x001002 (no trap)", pc)
+			}
+			if sr := cpu.Registers().SR; sr&0x1F != 0x10 {
+				t.Errorf("XNZVC = %05b, want 10000", sr&0x1F)
+			}
+		})
+	}
+}
+
 func TestCHK(t *testing.T) {
 	tests := []struct {
 		name string

@@ -1325,7 +1325,10 @@ func makeCHK(dn, mode, reg uint16) opFunc {
 			c.exception(vecCHK)
 			return
 		}
-		c.setFlagsCmp(uint32(val), uint32(bound), uint32(bound-val), sizeWord)
+		// No trap: N, Z, V and C are clear and X is kept in every SST
+		// corpus case (the manual leaves Z, V and C undefined). The corpus
+		// has no case with a value of 0.
+		c.reg.SR &^= flagN | flagZ | flagV | flagC
 		c.cycles += 10 + eaBase
 	}
 }

@@ -196,6 +196,8 @@ is non-maskable.
   (MC68000 User's Manual Table 8-14): divide by zero 38 clocks; a CHK trap 38,
   or 40 for a negative value not above the bound where bound - value fits in a
   signed word (the manual gives 40 for all; the times follow the SST corpus).
+  Without a trap CHK clears N, Z, V and C, which the manual leaves undefined,
+  as the corpus does.
 - **Opcode dispatch** uses a 64K-entry lookup table indexed by the first
   instruction word for constant-time decode.
 - **Address errors** on word/long access to odd addresses halt the CPU rather
@@ -238,14 +240,12 @@ Include known-failure files (cycle approximations, TAS, TRAPV):
 go test -v -run TestSSTRunner -sstpath ~/path/to/m68000/v1 -sststrict
 ```
 
-The runner skips 11 files that fail due to documented design choices:
+The runner skips 6 files:
 
 | File | Reason |
 |---|---|
-| MULU, MULS, DIVU, DIVS | Flat worst-case cycle timing (see Design Notes) |
-| CHK | Fixed 34-cycle exception cost |
 | BTST, BCHG, BCLR, BSET | `#imm,Dn` cycle timing 2 off from hardware |
-| TAS, TRAPV | Not fully modeled |
+| TAS, TRAPV | Corpus not fully correct for these instructions |
 
 Tests that trigger address errors on odd addresses are auto-skipped at the
 individual test level (the emulator halts rather than pushing an exception
