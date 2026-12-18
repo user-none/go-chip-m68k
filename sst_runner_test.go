@@ -20,10 +20,6 @@ var sstSkip = map[string]string{
 	"TRAPV.json": "corpus not fully correct for TRAPV",
 
 	// Cycle count approximations (see README Design Notes):
-	// Divide uses flat worst-case values instead of operand-dependent timing.
-	"DIVU.json": "cycle approximation: flat worst-case 140 (real 76-140)",
-	"DIVS.json": "cycle approximation: flat worst-case 158 (real 120-158)",
-
 	// CHK exception processing uses a fixed 34-cycle cost rather than
 	// instruction-specific timing which varies by addressing mode and trap condition.
 	"CHK.json": "cycle approximation: fixed 34-cycle exception cost",

@@ -947,9 +947,69 @@ func registerDIVU() {
 	}
 }
 
+// divuCycles returns the DIVU execution time. The manual gives only the
+// maximum (Table 8-4); this matches every case of the SST corpus. An
+// overflow (dividend high word >= divisor) takes 10 clocks. Otherwise the
+// time is 136 clocks less a cost per step of a 16-step restoring division:
+// 4 when the remainder's top bit shifts out, 2 when the shifted remainder
+// is >= the divisor. The last step costs nothing either way.
+func divuCycles(dividend, divisor uint32) uint64 {
+	if dividend>>16 >= divisor {
+		return 10
+	}
+	r := dividend >> 16
+	cycles := uint64(136)
+	for i := 15; i > 0; i-- {
+		carry := r&0x8000 != 0
+		r = (r<<1 | (dividend>>uint(i))&1) & 0x1FFFF
+		if carry {
+			r -= divisor
+			cycles -= 4
+		} else if r >= divisor {
+			r -= divisor
+			cycles -= 2
+		}
+	}
+	return cycles
+}
+
+// divsCycles returns the DIVS execution time. The manual gives only the
+// maximum (Table 8-4); this matches every case of the SST corpus. An
+// overflow found before dividing (|dividend| high word >= |divisor|) takes
+// 16 clocks, 18 with a negative dividend. Otherwise the time is 150
+// clocks, plus 2 for a negative divisor only, 6 for a negative dividend
+// only, 4 for both, less 2 for each 1 in bits 15-1 of
+// |dividend| / |divisor|. The corpus has no quotient of -32768, the only
+// case with bit 15 set and no overflow, so that case is not verified.
+func divsCycles(dividend, divisor int32) uint64 {
+	ad, av := uint32(dividend), uint32(divisor)
+	if dividend < 0 {
+		ad = -ad
+	}
+	if divisor < 0 {
+		av = -av
+	}
+	if ad>>16 >= av {
+		if dividend < 0 {
+			return 18
+		}
+		return 16
+	}
+	cycles := uint64(150)
+	switch {
+	case dividend < 0 && divisor < 0:
+		cycles += 4
+	case dividend < 0:
+		cycles += 6
+	case divisor < 0:
+		cycles += 2
+	}
+	return cycles - 2*uint64(bits.OnesCount32((ad/av)&0xFFFE))
+}
+
 func makeDIVU(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		divisor := read(c, sizeWord)
 		if divisor == 0 {
@@ -966,10 +1026,7 @@ func makeDIVU(dn, mode, reg uint16) opFunc {
 			c.reg.D[dn] = (remainder&0xFFFF)<<16 | (quotient & 0xFFFF)
 			c.setFlagsLogical(quotient, sizeWord)
 		}
-		c.cycles += 140 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
+		c.cycles += divuCycles(dividend, divisor) + eaBase
 	}
 }
 
@@ -994,7 +1051,7 @@ func registerDIVS() {
 
 func makeDIVS(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		divisor := int32(int16(read(c, sizeWord)))
 		if divisor == 0 {
@@ -1011,10 +1068,7 @@ func makeDIVS(dn, mode, reg uint16) opFunc {
 			c.reg.D[dn] = uint32(remainder&0xFFFF)<<16 | uint32(quotient)&0xFFFF
 			c.setFlagsLogical(uint32(quotient), sizeWord)
 		}
-		c.cycles += 158 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
+		c.cycles += divsCycles(dividend, divisor) + eaBase
 	}
 }
 
