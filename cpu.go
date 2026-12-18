@@ -207,6 +207,27 @@ func (c *CPU) Registers() Registers {
 	return c.reg
 }
 
+// IR returns the first word of the executing instruction, the same value
+// as Registers().IR without copying the register set. During a bus access
+// it is the instruction making the access.
+func (c *CPU) IR() uint16 {
+	return c.reg.IR
+}
+
+// PC returns the program counter, the same value as Registers().PC without
+// copying the register set. During a bus access it is the address past
+// the words of the instruction fetched so far.
+func (c *CPU) PC() uint32 {
+	return c.reg.PC
+}
+
+// Stopped returns true while the CPU is stopped by the STOP instruction.
+// It stays stopped until an interrupt above the mask is taken. This is
+// separate from Halted, which reports a double bus fault.
+func (c *CPU) Stopped() bool {
+	return c.stopped
+}
+
 // RequestInterrupt queues an interrupt at the given priority level (1-7).
 // Pass nil for vector to use auto-vectoring.
 // A higher level replaces a lower pending level.

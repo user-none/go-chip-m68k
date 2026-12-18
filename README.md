@@ -87,6 +87,7 @@ to reset connected peripherals.
 | `Step() int` | Execute one instruction, return cycles consumed |
 | `StepCycles(budget int) int` | Execute one instruction within a cycle budget |
 | `Halted() bool` | True if the CPU is halted (address error) |
+| `Stopped() bool` | True while stopped by STOP, until an interrupt is taken |
 | `Cycles() uint64` | Total cycle count since last reset |
 
 ### State Access
@@ -94,6 +95,8 @@ to reset connected peripherals.
 | Function | Description |
 |---|---|
 | `Registers() Registers` | Snapshot of all programmer-visible registers |
+| `IR() uint16` | First word of the executing instruction, without a register copy |
+| `PC() uint32` | Program counter, without a register copy |
 | `SetState(regs Registers)` | Set all registers directly (for testing) |
 
 ### Interrupts

@@ -1121,6 +1121,82 @@ func TestStepCycles(t *testing.T) {
 	})
 }
 
+// accessBus is a testBus that records IR() and PC() at each byte write,
+// so the accessors can be checked while an instruction is executing.
+type accessBus struct {
+	testBus
+	cpu *CPU
+	irs []uint16
+	pcs []uint32
+}
+
+func (b *accessBus) Write8(addr uint32, val uint8) {
+	b.irs = append(b.irs, b.cpu.IR())
+	b.pcs = append(b.pcs, b.cpu.PC())
+	b.testBus.Write8(addr, val)
+}
+
+// TestIRPC verifies that IR and PC match Registers after an instruction
+// and during the instruction's own bus write.
+func TestIRPC(t *testing.T) {
+	bus := &accessBus{}
+	bus.Write16(0x1000, 0x1080) // MOVE.B D0,(A0)
+	bus.Write16(0x1002, 0x4E71) // NOP
+	cpu := &CPU{bus: bus}
+	bus.cpu = cpu
+	cpu.SetState(Registers{PC: 0x1000, SR: 0x2700, SSP: 0x10000, A: [8]uint32{0x8000}})
+
+	cpu.Step()
+	if len(bus.irs) != 1 {
+		t.Fatalf("byte writes = %d, want 1", len(bus.irs))
+	}
+	if bus.irs[0] != 0x1080 {
+		t.Errorf("IR during write = 0x%04X, want 0x1080", bus.irs[0])
+	}
+	if bus.pcs[0] != 0x1002 {
+		t.Errorf("PC during write = 0x%06X, want 0x001002", bus.pcs[0])
+	}
+	reg := cpu.Registers()
+	if cpu.IR() != reg.IR {
+		t.Errorf("IR() = 0x%04X, Registers().IR = 0x%04X", cpu.IR(), reg.IR)
+	}
+	if cpu.PC() != reg.PC {
+		t.Errorf("PC() = 0x%06X, Registers().PC = 0x%06X", cpu.PC(), reg.PC)
+	}
+
+	cpu.Step()
+	if cpu.IR() != 0x4E71 {
+		t.Errorf("IR() after NOP = 0x%04X, want 0x4E71", cpu.IR())
+	}
+	if cpu.PC() != 0x1004 {
+		t.Errorf("PC() after NOP = 0x%06X, want 0x001004", cpu.PC())
+	}
+}
+
+// TestStopped verifies that Stopped reports the STOP state: set by STOP,
+// kept while no interrupt is taken, cleared when an interrupt is taken.
+func TestStopped(t *testing.T) {
+	cpu, bus := setIPLCPU(0x2000)
+	bus.Write16(0x1000, 0x4E72) // STOP #$2000
+	bus.Write16(0x1002, 0x2000)
+	if cpu.Stopped() {
+		t.Fatal("Stopped() = true before STOP")
+	}
+	cpu.Step()
+	if !cpu.Stopped() {
+		t.Fatal("Stopped() = false after STOP")
+	}
+	cpu.Step()
+	if !cpu.Stopped() {
+		t.Fatal("Stopped() = false while no interrupt is pending")
+	}
+	cpu.SetIPL(2, nil)
+	cpu.Step()
+	if cpu.Stopped() {
+		t.Error("Stopped() = true after the interrupt was taken")
+	}
+}
+
 func TestAddCycles(t *testing.T) {
 	cpu, _ := newNOPCPU(1)
 
