@@ -1013,6 +1013,8 @@ func makeDIVU(dn, mode, reg uint16) opFunc {
 	return func(c *CPU) {
 		divisor := read(c, sizeWord)
 		if divisor == 0 {
+			// Table 8-14: 38 clocks plus EA, 34 of them charged by exception.
+			c.cycles += 4 + eaBase
 			c.exception(vecDivideByZero)
 			return
 		}
@@ -1055,6 +1057,8 @@ func makeDIVS(dn, mode, reg uint16) opFunc {
 	return func(c *CPU) {
 		divisor := int32(int16(read(c, sizeWord)))
 		if divisor == 0 {
+			// Table 8-14: 38 clocks plus EA, 34 of them charged by exception.
+			c.cycles += 4 + eaBase
 			c.exception(vecDivideByZero)
 			return
 		}
@@ -1290,27 +1294,38 @@ func registerCHK() {
 	}
 }
 
+// chkTrapCycles returns the clocks a CHK trap takes beyond the 34 that
+// exception charges, without the EA time. Table 8-14 gives 40 in total;
+// the SST corpus has 40 only for a negative value that is not above the
+// bound and where bound - value fits in a signed word, and 38 for every
+// other trap.
+func chkTrapCycles(val, bound int16) uint64 {
+	if val < 0 && val <= bound && int32(bound)-int32(val) <= 0x7FFF {
+		return 6
+	}
+	return 4
+}
+
 func makeCHK(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		bound := int16(read(c, sizeWord))
 		val := int16(c.reg.D[dn] & 0xFFFF)
 		if val < 0 {
 			c.reg.SR &^= flagN | flagZ | flagV | flagC
 			c.reg.SR |= flagN
+			c.cycles += chkTrapCycles(val, bound) + eaBase
 			c.exception(vecCHK)
 			return
 		}
 		if val > bound {
 			c.reg.SR &^= flagN | flagZ | flagV | flagC
+			c.cycles += chkTrapCycles(val, bound) + eaBase
 			c.exception(vecCHK)
 			return
 		}
 		c.setFlagsCmp(uint32(val), uint32(bound), uint32(bound-val), sizeWord)
 		c.cycles += 10 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
 	}
 }

@@ -19,11 +19,11 @@ var sstSkip = map[string]string{
 	"TAS.json":   "corpus not fully correct for TAS",
 	"TRAPV.json": "corpus not fully correct for TRAPV",
 
-	// Cycle count approximations (see README Design Notes):
-	// CHK exception processing uses a fixed 34-cycle cost rather than
-	// instruction-specific timing which varies by addressing mode and trap condition.
-	"CHK.json": "cycle approximation: fixed 34-cycle exception cost",
+	// CHK without a trap sets Z when the value equals the bound; the corpus
+	// clears it.
+	"CHK.json": "Z flag after CHK without a trap",
 
+	// Cycle count approximations (see README Design Notes):
 	// Bit manipulation #imm,Dn timing: PRM values are 2 cycles off from
 	// hardware-verified results for all four instructions.
 	"BTST.json": "cycle approximation: BTST #imm,Dn 8 vs hardware 10",

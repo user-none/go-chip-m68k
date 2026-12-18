@@ -178,9 +178,6 @@ is non-maskable.
 
 - **Cycle counts** are per-instruction accurate for most instructions, using
   addressing-mode-specific timing from the Motorola PRM. Known approximations:
-  - CHK exception processing uses a fixed 34-cycle cost (the standard exception
-    overhead) rather than the instruction-specific timing which varies by
-    addressing mode and trap condition.
   - Bit manipulation immediate-to-data-register (`BTST/BCHG/BCLR/BSET #imm,Dn`)
     timing uses PRM values that are 2 cycles off from hardware-verified results
     ([SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)):
@@ -195,6 +192,10 @@ is non-maskable.
   restoring division whose steps each cost less when a quotient bit is set,
   with separate costs for overflow and for the operand signs (DIVS). See
   `divuCycles` and `divsCycles`.
+- **CHK and divide by zero** exceptions take their own times plus the EA time
+  (MC68000 User's Manual Table 8-14): divide by zero 38 clocks; a CHK trap 38,
+  or 40 for a negative value not above the bound where bound - value fits in a
+  signed word (the manual gives 40 for all; the times follow the SST corpus).
 - **Opcode dispatch** uses a 64K-entry lookup table indexed by the first
   instruction word for constant-time decode.
 - **Address errors** on word/long access to odd addresses halt the CPU rather
@@ -211,8 +212,6 @@ MC68000 reference data at
 spans all 127 instructions with 14 test cases each (5 hand-picked + 9
 algorithmically selected from the JSON corpus), validating register results,
 memory writes, flag calculations, cycle counts, and addressing mode behavior.
-Cycle counts for CHK are excluded from these test assertions because CHK uses
-a documented approximation (see Design Notes above).
 
 ```
 go test ./...
