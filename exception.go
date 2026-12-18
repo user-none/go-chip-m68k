@@ -16,8 +16,6 @@ const (
 	vecTrace              = 9
 	vecLineA              = 10
 	vecLineF              = 11
-	vecUninitialized      = 15
-	vecSpuriousInterrupt  = 24
 	vecAutoVector1        = 25
 	vecTrap0              = 32 // TRAP #0 through TRAP #15 = vectors 32-47
 )
@@ -54,18 +52,10 @@ func (c *CPU) exception(vector int) {
 	c.pushLong(pushPC)
 	c.pushWord(oldSR)
 
-	// Read handler address from vector table
-	addr := c.readBus(sizeLong, uint32(vector)*4)
-	if addr == 0 {
-		// Uninitialized vector: try the uninitialized-interrupt vector
-		addr = c.readBus(sizeLong, vecUninitialized*4)
-		if addr == 0 {
-			// Double fault on uninitialized vectors: halt
-			c.halted = true
-			return
-		}
-	}
-	c.reg.PC = addr
+	// Read the handler address from the vector table. A vector holding 0
+	// is used as is: the CPU does not test the contents (M68000 User's
+	// Manual Sec 6.3.3).
+	c.reg.PC = c.readBus(sizeLong, uint32(vector)*4)
 
 	c.cycles += 34
 }

@@ -48,13 +48,10 @@ func (c *CPU) processInterrupt() {
 		vectorNum = 24 + level // auto-vector
 	}
 
-	// Read handler address
-	addr := c.readBus(sizeLong, uint32(vectorNum)*4)
-	if addr == 0 {
-		addr = c.readBus(sizeLong, vecSpuriousInterrupt*4)
-	}
-
-	c.reg.PC = addr
+	// Read the handler address. A vector holding 0 is used as is: the
+	// spurious interrupt vector is only taken when no device responds to
+	// the acknowledge (M68000 User's Manual Sec 6.3.4).
+	c.reg.PC = c.readBus(sizeLong, uint32(vectorNum)*4)
 
 	c.stopped = false
 	c.cycles += 44

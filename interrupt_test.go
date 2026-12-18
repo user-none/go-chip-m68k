@@ -138,3 +138,43 @@ func TestInterruptAcknowledge(t *testing.T) {
 		t.Errorf("PC = 0x%06X, want 0x002002 (first handler NOP run)", pc)
 	}
 }
+
+// TestZeroVector verifies that an exception or interrupt through a vector
+// holding 0 jumps to address 0. The CPU does not test the vector's
+// contents: vector 15 is a number an uninitialized peripheral supplies and
+// vector 24 is taken when no device responds (M68000 User's Manual Sec
+// 6.3.3, 6.3.4), so neither replaces a zero vector.
+func TestZeroVector(t *testing.T) {
+	t.Run("exception", func(t *testing.T) {
+		for _, v15 := range []uint32{0, 0x3000} {
+			bus := &testBus{}
+			bus.Write16(0x1000, 0x4E40) // TRAP #0 (vector 32, left 0)
+			bus.Write32(15*4, v15)      // uninitialized interrupt vector
+			bus.Write32(24*4, 0x4000)   // spurious interrupt vector
+			cpu := &CPU{bus: bus}
+			cpu.SetState(Registers{PC: 0x1000, SR: 0x2700, SSP: 0x10000})
+			cpu.Step()
+			if cpu.Halted() {
+				t.Fatalf("vector 15 = 0x%X: CPU halted", v15)
+			}
+			if pc := cpu.Registers().PC; pc != 0 {
+				t.Errorf("vector 15 = 0x%X: PC = 0x%06X, want 0", v15, pc)
+			}
+		}
+	})
+	t.Run("interrupt", func(t *testing.T) {
+		cpu, bus := setIPLCPU(0x2000)
+		bus.Write32(0x68, 0)      // level 2 autovector
+		bus.Write32(24*4, 0x4000) // spurious interrupt vector
+		bus.Write32(15*4, 0x3000) // uninitialized interrupt vector
+		bus.Write16(0, 0x4E71)    // NOP at the handler address 0
+		cpu.SetIPL(2, nil)
+		cpu.Step() // takes the interrupt and runs the first handler instruction
+		if cpu.Halted() {
+			t.Fatal("CPU halted")
+		}
+		if pc := cpu.Registers().PC; pc != 2 {
+			t.Errorf("PC = 0x%06X, want 0x000002 (NOP at 0 run)", pc)
+		}
+	})
+}

@@ -166,7 +166,6 @@ The CPU supports the standard MC68000 exception model:
 - **TRAPV** (vector 7): Overflow trap
 - **Privilege Violation** (vector 8): Supervisor instruction in user mode
 - **Line-A / Line-F** (vectors 10-11): Unimplemented opcode lines
-- **Spurious Interrupt** (vector 24): Interrupt with no vector
 - **Auto-vectors** (vectors 25-31): Hardware interrupt levels 1-7
 - **TRAP #0-#15** (vectors 32-47): Software traps
 
@@ -199,6 +198,11 @@ is non-maskable.
   signed word (the manual gives 40 for all; the times follow the SST corpus).
   Without a trap CHK clears N, Z, V and C, which the manual leaves undefined,
   as the corpus does.
+- **Vectors** are used as read, including 0: an exception or interrupt through
+  a vector holding 0 jumps to address 0. The uninitialized interrupt vector
+  (15) and the spurious interrupt vector (24) are only taken when a device
+  supplies vector 15 or no device responds to the acknowledge (MC68000 User's
+  Manual Sec 6.3.3, 6.3.4); with `SetIPL` the device always responds.
 - **Opcode dispatch** uses a 64K-entry lookup table indexed by the first
   instruction word for constant-time decode.
 - **Address errors** on word/long access to odd addresses halt the CPU rather
