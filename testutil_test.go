@@ -67,6 +67,17 @@ type cpuState struct {
 // when loading initial state and comparing final state.
 const prefetchOffset uint32 = 4
 
+// stopWant adjusts the expected state of a STOP test. STOP does not
+// refill the prefetch queue, so when it executes (supervisor mode) the
+// data's final PC is the next instruction itself, not 4 bytes past it.
+// The PC is offset so the prefetchOffset subtraction leaves it as is.
+func stopWant(init, want cpuState) cpuState {
+	if init.SR&0x2000 != 0 {
+		want.PC += prefetchOffset
+	}
+	return want
+}
+
 // runTest loads initial state, executes one Step, and compares against expected state.
 // PC values from the test data are adjusted by -prefetchOffset to account for the
 // 68000's prefetch pipeline (instruction is at PC-4 in the hardware model).

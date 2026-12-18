@@ -24,6 +24,14 @@ type Bus interface {
 	Reset()
 }
 
+// InterruptAcknowledger is an optional extension of Bus. When the bus
+// implements it, the CPU calls AcknowledgeInterrupt with the level of each
+// interrupt it takes, at the interrupt acknowledge cycle (M68000 User's
+// Manual Sec 6.3.2), so the interrupting device can withdraw its request.
+type InterruptAcknowledger interface {
+	AcknowledgeInterrupt(level uint8)
+}
+
 // Registers holds the programmer-visible state of the MC68000.
 type Registers struct {
 	D   [8]uint32 // Data registers
@@ -50,8 +58,9 @@ type CPU struct {
 	prevPC  uint32 // PC of the previous instruction (for diagnostics)
 
 	// Interrupt state
-	pendingIPL uint8  // Pending interrupt priority level (1-7, 0=none)
-	pendingVec *uint8 // Pending interrupt vector (nil = auto-vector)
+	ack        InterruptAcknowledger // bus as an InterruptAcknowledger, or nil
+	pendingIPL uint8                 // Pending interrupt priority level (1-7, 0=none)
+	pendingVec *uint8                // Pending interrupt vector (nil = auto-vector)
 
 	// Cycle deficit from StepCycles when an instruction's cost exceeded the budget.
 	deficit int
@@ -61,6 +70,7 @@ type CPU struct {
 // The reset reads the initial SSP from address 0 and PC from address 4.
 func New(bus Bus) *CPU {
 	c := &CPU{bus: bus}
+	c.ack, _ = bus.(InterruptAcknowledger)
 	c.Reset()
 	return c
 }

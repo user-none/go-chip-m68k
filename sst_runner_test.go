@@ -198,6 +198,9 @@ func TestSSTRunner(t *testing.T) {
 				init := jt.Initial.toM68kState()
 				want := jt.Final.toM68kState()
 				want.Cycles = jt.Length
+				if fname == "STOP.json" {
+					want = stopWant(init, want)
+				}
 
 				t.Run(jt.Name, func(t *testing.T) {
 					runSSTTest(t, init, want)

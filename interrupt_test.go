@@ -62,3 +62,79 @@ func TestSetIPLLevelSensitive(t *testing.T) {
 		}
 	})
 }
+
+// TestSTOPResumesAfterInterrupt verifies that an interrupt taken while the
+// CPU is stopped pushes the address of the instruction after STOP, so RTE
+// continues past the STOP instead of stopping again (M68000 PRM, STOP).
+func TestSTOPResumesAfterInterrupt(t *testing.T) {
+	cpu, bus := setIPLCPU(0x2000)
+	bus.Write16(0x1000, 0x4E72) // STOP #$2000
+	bus.Write16(0x1002, 0x2000)
+	bus.Write16(0x2000, 0x4E73) // RTE
+	cpu.Step()
+	if pc := cpu.Registers().PC; pc != 0x1004 {
+		t.Fatalf("PC after STOP = 0x%06X, want 0x001004", pc)
+	}
+	cpu.Step()
+	if pc := cpu.Registers().PC; pc != 0x1004 {
+		t.Fatalf("PC while stopped = 0x%06X, want 0x001004", pc)
+	}
+	cpu.SetIPL(2, nil)
+	cpu.Step()
+	if pc := cpu.Registers().PC; pc != 0x2000 {
+		t.Fatalf("PC after interrupt = 0x%06X, want handler 0x002000", pc)
+	}
+	sp := cpu.Registers().A[7]
+	if ret := bus.Read32(sp + 2); ret != 0x1004 {
+		t.Errorf("stacked PC = 0x%06X, want 0x001004", ret)
+	}
+	cpu.SetIPL(0, nil)
+	cpu.Step()
+	if pc := cpu.Registers().PC; pc != 0x1004 {
+		t.Errorf("PC after RTE = 0x%06X, want 0x001004", pc)
+	}
+}
+
+// ackBus is a testBus that records interrupt acknowledge levels.
+type ackBus struct {
+	testBus
+	acks []uint8
+}
+
+func (b *ackBus) AcknowledgeInterrupt(level uint8) {
+	b.acks = append(b.acks, level)
+}
+
+// TestInterruptAcknowledge verifies that a bus implementing
+// InterruptAcknowledger is told the level of each interrupt taken, and is
+// not called for a request the mask holds off.
+func TestInterruptAcknowledge(t *testing.T) {
+	bus := &ackBus{}
+	fillNOPs(&bus.testBus, 0x1000, 8)
+	fillNOPs(&bus.testBus, 0x2000, 8)
+	bus.Write32(0x78, 0x2000) // level 6 autovector
+	bus.Write32(0, 0x10000)
+	bus.Write32(4, 0x1000)
+	cpu := New(bus)
+
+	cpu.SetIPL(6, nil) // masked by SR $2700 after reset
+	cpu.Step()
+	if len(bus.acks) != 0 {
+		t.Fatalf("acks = %v while masked, want none", bus.acks)
+	}
+	if pc := cpu.Registers().PC; pc != 0x1002 {
+		t.Fatalf("PC = 0x%06X, want 0x001002", pc)
+	}
+
+	regs := cpu.Registers()
+	regs.SR = 0x2000
+	cpu.SetState(regs)
+	cpu.SetIPL(6, nil)
+	cpu.Step()
+	if len(bus.acks) != 1 || bus.acks[0] != 6 {
+		t.Fatalf("acks = %v, want [6]", bus.acks)
+	}
+	if pc := cpu.Registers().PC; pc != 0x2002 {
+		t.Errorf("PC = 0x%06X, want 0x002002 (first handler NOP run)", pc)
+	}
+}

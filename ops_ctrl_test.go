@@ -641,7 +641,7 @@ func TestSTOP(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			runTest(t, tt.init, tt.want)
+			runTest(t, tt.init, stopWant(tt.init, tt.want))
 		})
 	}
 }

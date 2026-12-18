@@ -22,6 +22,9 @@ func (c *CPU) processInterrupt() {
 	vec := c.pendingVec
 	c.pendingIPL = 0
 	c.pendingVec = nil
+	if c.ack != nil {
+		c.ack.AcknowledgeInterrupt(level)
+	}
 
 	oldSR := c.reg.SR
 

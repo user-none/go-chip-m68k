@@ -1,6 +1,6 @@
 package m68k
 
-import "log"
+//import "log"
 
 // MC68000 exception vector numbers.
 const (
@@ -27,7 +27,7 @@ const (
 func (c *CPU) exception(vector int) {
 	// Log error exceptions (vectors 2-11) for diagnostics
 	if vector >= vecBusError && vector <= vecLineF {
-		log.Printf("[m68k] exception %d at PC=%06x SR=%04x", vector, c.reg.PC, c.reg.SR)
+		//log.Printf("[m68k] exception %d at PC=%06x SR=%04x", vector, c.reg.PC, c.reg.SR)
 	}
 
 	// Determine the PC to push. For group 1 fault exceptions (illegal

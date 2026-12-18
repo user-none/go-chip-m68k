@@ -37,11 +37,8 @@ func opSTOP(c *CPU) {
 	imm := c.fetchPC()
 	c.setSR(imm)
 	c.stopped = true
-	// The 68000 halts after STOP, and the prefetch pipeline does not
-	// advance. To match the hardware PC state, rewind PC to the
-	// instruction start so that resuming via interrupt sees the
-	// correct next-instruction address in the exception frame.
-	c.reg.PC = c.prevPC
+	// PC is left at the instruction after STOP, which is the return
+	// address pushed when an interrupt resumes execution.
 	c.cycles += 4
 }
 
