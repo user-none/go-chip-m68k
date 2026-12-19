@@ -101,6 +101,40 @@ to reset connected peripherals.
 | `PC() uint32` | Program counter, without a register copy |
 | `SetState(regs Registers)` | Set all registers directly (for testing) |
 
+### Save States
+
+| Function | Description |
+|---|---|
+| `Serialize() []byte` | Return the CPU state as a new blob |
+| `Deserialize(buf []byte) error` | Restore the CPU state from a blob |
+| `ValidateState(buf []byte) error` | Check a blob without a CPU; changes nothing |
+| `SerializeSize` | Largest blob `Serialize` writes, for size estimates |
+
+Save at an instruction boundary (between `Step` calls). The bus is not part
+of the state.
+
+A blob is a version byte followed by tagged field records, big-endian:
+
+    blob:  version u8 | field records
+    field: nameLen u8 | name | size u32 | data[size]
+
+Records may appear in any order. The fields are `d0`-`d7`, `a0`-`a7`, `pc`,
+`sr`, `usp`, `ssp`, `ir`, `irq` and `irc` (prefetch queue), `cycles`,
+`stopped`, `halted`, `pendingIPL`, `pendingVec` and `deficit`. All are
+required except `pendingVec`, which is present only when a pending interrupt
+carries a vector. The blob length varies, up to `SerializeSize`.
+
+`Deserialize` and `ValidateState` reject a blob whose version is newer than
+the one written or older than the oldest supported, a truncated record, an
+unknown, repeated or missing field, a field of the wrong size, and an out of
+range value (undefined `sr` bits, `stopped` or `halted` other than 0 or 1,
+`pendingIPL` above 7, a negative `deficit`). `Deserialize` checks the whole
+blob before changing anything, so on an error the CPU is unchanged.
+
+Version 2 is the tagged format and the oldest accepted. Version 1, the
+earlier fixed layout, is rejected: it has no prefetch queue, and the queue
+cannot be rebuilt without memory.
+
 ### Interrupts
 
 | Function | Description |
