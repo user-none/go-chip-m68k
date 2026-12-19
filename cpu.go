@@ -8,8 +8,6 @@
 //   - Dual stack pointers (USP for user mode, SSP for supervisor mode)
 package m68k
 
-import "log"
-
 // Bus provides word-aligned memory access for the CPU.
 // All addresses are 24-bit (masked by the CPU before calling).
 // Word and long accesses to odd addresses are detected by the CPU
@@ -64,6 +62,22 @@ type CPU struct {
 
 	// Cycle deficit from StepCycles when an instruction's cost exceeded the budget.
 	deficit int
+
+	// Prefetch queue: irq holds the instruction word, irc the word after
+	// it, and au is the address of the next prefetch.
+	irq uint16
+	irc uint16
+	au  uint32
+
+	// faultPC is the PC stacked by an address error. Instructions set it at
+	// the points the 68000 updates its PC register.
+	faultPC uint32
+
+	// npDone is set when the instruction made its final prefetch.
+	npDone bool
+
+	// fc is the function code of the last bus cycle.
+	fc uint8
 }
 
 // New creates a CPU wired to the given bus and performs a hardware reset.
@@ -90,6 +104,12 @@ func (c *CPU) Reset() {
 	c.reg.A[7] = ssp
 	c.reg.SSP = ssp
 	c.reg.PC = c.bus.Read32(4)
+	if c.reg.PC&1 != 0 {
+		// An address error during reset processing halts the CPU.
+		c.halted = true
+		return
+	}
+	c.loadQueue(c.reg.PC)
 }
 
 // Halted returns true if the CPU is halted due to a double bus fault.
@@ -105,26 +125,32 @@ func (c *CPU) Step() int {
 	}
 
 	before := c.cycles
+	c.run()
+	return int(c.cycles - before)
+}
+
+// run takes a pending interrupt and executes one instruction. An address
+// error aborts the instruction at the faulting access and is taken as an
+// exception by recoverFault.
+func (c *CPU) run() {
+	defer c.recoverFault()
 
 	if c.stopped {
 		c.cycles += 4
 		c.checkInterrupt()
-		return int(c.cycles - before)
+		return
 	}
 
 	c.checkInterrupt()
 
-	// Address error: instruction fetch from odd PC
-	if c.reg.PC&1 != 0 {
-		log.Printf("[m68k] address error: odd PC=%06x prevPC=%06x prevIR=%04x",
-			c.reg.PC, c.prevPC, c.ir)
-		c.halted = true
-		return 0
-	}
-
-	c.prevPC = c.reg.PC
-	c.ir = c.fetchPC()
+	// The instruction word is at the head of the queue; the queue's next
+	// word is at PC+2.
+	c.prevPC = c.au - 4
+	c.reg.PC = c.au - 2
+	c.faultPC = c.reg.PC
+	c.ir = c.irq
 	c.reg.IR = c.ir
+	c.npDone = false
 
 	handler := opcodeTable[c.ir]
 	if handler == nil {
@@ -139,17 +165,15 @@ func (c *CPU) Step() int {
 	} else {
 		handler(c)
 	}
-
-	// Post-instruction odd-PC check: catch branches/jumps to odd addresses.
-	// On real hardware the prefetch pipeline would trigger this during the
-	// instruction; we don't model prefetch so check here instead.
-	if !c.halted && c.reg.PC&1 != 0 {
-		log.Printf("[m68k] address error: odd PC=%06x prevPC=%06x IR=%04x",
-			c.reg.PC, c.prevPC, c.ir)
-		c.halted = true
+	if !c.npDone {
+		c.prefetchNext()
 	}
-
-	return int(c.cycles - before)
+	c.reg.PC = c.au - 4
+	if c.stopped {
+		// STOP leaves the queue as it was: the next instruction, where an
+		// interrupt returns to, is at au.
+		c.reg.PC = c.au
+	}
 }
 
 // StepCycles executes a single instruction within the given cycle budget.
@@ -251,78 +275,17 @@ func (c *CPU) SetIPL(level uint8, vector *uint8) {
 	c.pendingVec = vector
 }
 
-// readBus reads from the bus with 24-bit address masking.
-// Word and long accesses to odd addresses halt the CPU (address error).
-func (c *CPU) readBus(sz size, addr uint32) uint32 {
-	if c.halted {
-		return 0
-	}
-	if sz != sizeByte && addr&1 != 0 {
-		log.Printf("[m68k] address error: read %s from odd addr=%06x PC=%06x prevPC=%06x IR=%04x",
-			sz, addr&0xFFFFFF, c.reg.PC, c.prevPC, c.ir)
-		c.halted = true
-		return 0
-	}
-	addr &= 0xFFFFFF
-	switch sz {
-	case sizeByte:
-		return uint32(c.bus.Read8(addr))
-	case sizeWord:
-		return uint32(c.bus.Read16(addr))
-	case sizeLong:
-		return uint32(c.bus.Read32(addr))
-	}
-	return 0
-}
-
-// writeBus writes to the bus with 24-bit address masking.
-// Word and long accesses to odd addresses halt the CPU (address error).
-func (c *CPU) writeBus(sz size, addr uint32, val uint32) {
-	if c.halted {
-		return
-	}
-	if sz != sizeByte && addr&1 != 0 {
-		log.Printf("[m68k] address error: write %s to odd addr=%06x val=%08x PC=%06x prevPC=%06x IR=%04x",
-			sz, addr&0xFFFFFF, val&sz.Mask(), c.reg.PC, c.prevPC, c.ir)
-		c.halted = true
-		return
-	}
-	addr &= 0xFFFFFF
-	val &= sz.Mask()
-	switch sz {
-	case sizeByte:
-		c.bus.Write8(addr, uint8(val))
-	case sizeWord:
-		c.bus.Write16(addr, uint16(val))
-	case sizeLong:
-		c.bus.Write32(addr, val)
-	}
-}
-
-// fetchPC reads a 16-bit word at the current PC and advances PC by 2.
-func (c *CPU) fetchPC() uint16 {
-	val := c.readBus(sizeWord, c.reg.PC)
-	c.reg.PC += 2
-	return uint16(val)
-}
-
-// fetchPCLong reads a 32-bit long at the current PC and advances PC by 4.
-func (c *CPU) fetchPCLong() uint32 {
-	hi := c.fetchPC()
-	lo := c.fetchPC()
-	return uint32(hi)<<16 | uint32(lo)
-}
-
 // pushWord pushes a 16-bit word onto the active stack (A7).
 func (c *CPU) pushWord(val uint16) {
 	c.reg.A[7] -= 2
 	c.writeBus(sizeWord, c.reg.A[7], uint32(val))
 }
 
-// pushLong pushes a 32-bit long onto the active stack (A7).
+// pushLong pushes a 32-bit long onto the active stack (A7), low word
+// first as for any predecrement write.
 func (c *CPU) pushLong(val uint32) {
 	c.reg.A[7] -= 4
-	c.writeBus(sizeLong, c.reg.A[7], val)
+	c.writeBusLowFirst(sizeLong, c.reg.A[7], val)
 }
 
 // popWord pops a 16-bit word from the active stack (A7).
@@ -395,4 +358,5 @@ func (c *CPU) SetState(regs Registers) {
 	} else {
 		c.reg.A[7] = regs.USP
 	}
+	c.loadQueue(regs.PC)
 }

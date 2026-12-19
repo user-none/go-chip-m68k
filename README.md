@@ -68,10 +68,12 @@ type Bus interface {
 ```
 
 All addresses passed to `Bus` methods are masked to 24 bits by the CPU.
-Each method handles a specific access width: `Read8`/`Write8` for byte,
-`Read16`/`Write16` for word, and `Read32`/`Write32` for long. Word and long
-accesses to odd addresses are detected by the CPU and cause an address error
-before reaching the bus.
+The CPU makes one call per bus cycle: `Read8`/`Write8` for a byte and
+`Read16`/`Write16` for a word. A long operand is two word bus cycles (high
+word first, except predecrement writes, which write the low word first), so
+`Read32`/`Write32` are not called by the CPU. Word and long accesses to odd
+addresses are detected by the CPU and cause an address error without
+reaching the bus.
 
 `Reset()` is called when the CPU executes a RESET instruction, allowing the bus
 to reset connected peripherals.
@@ -86,7 +88,7 @@ to reset connected peripherals.
 | `Reset()` | Hardware reset: load SSP from 0x0, PC from 0x4, enter supervisor mode |
 | `Step() int` | Execute one instruction, return cycles consumed |
 | `StepCycles(budget int) int` | Execute one instruction within a cycle budget |
-| `Halted() bool` | True if the CPU is halted (address error) |
+| `Halted() bool` | True if the CPU is halted (double fault) |
 | `Stopped() bool` | True while stopped by STOP, until an interrupt is taken |
 | `Cycles() uint64` | Total cycle count since last reset |
 
@@ -175,10 +177,12 @@ is non-maskable.
 
 ## Design Notes
 
-- **Cycle counts** are per-instruction, using addressing-mode-specific timing
-  from the Motorola manuals with the EA cost included for all instructions.
-  Where the manual gives only a maximum or differs from the SST corpus, the
-  corpus is followed (the items below).
+- **Bus cycle level**: each instruction runs as its sequence of bus cycles
+  and internal clocks in hardware order. A bus cycle is charged when it is
+  made, so `Cycles()` read from a bus callback is the clock that access
+  starts at. The two-word prefetch queue is modeled. Instruction totals
+  follow the Motorola manuals; where a manual gives only a maximum or a
+  different time, the items below give the timing used.
 - **Bit manipulation** on a data register takes 2 clocks less for a bit number
   below 16, for the static (`#imm,Dn`) forms as well as the dynamic ones
   (Table 8-8 gives the maximums). `BTST Dn,#imm` takes 10 clocks (Table 8-8
@@ -188,16 +192,14 @@ is non-maskable.
   number of 10 or 01 bit pairs in the source with a 0 appended below its LSB
   for MULS.
 - **Divide** timing depends on the operands. The manual gives only the
-  maximum, so the timing is derived from and matches the SST corpus: a
-  restoring division whose steps each cost less when a quotient bit is set,
-  with separate costs for overflow and for the operand signs (DIVS). See
-  `divuCycles` and `divsCycles`.
+  maximum. The timing is that of a restoring division whose steps each cost
+  less when a quotient bit is set, with separate costs for overflow and for
+  the operand signs (DIVS). See `divuCycles` and `divsCycles`.
 - **CHK and divide by zero** exceptions take their own times plus the EA time
   (MC68000 User's Manual Table 8-14): divide by zero 38 clocks; a CHK trap 38,
   or 40 for a negative value not above the bound where bound - value fits in a
-  signed word (the manual gives 40 for all; the times follow the SST corpus).
-  Without a trap CHK clears N, Z, V and C, which the manual leaves undefined,
-  as the corpus does.
+  signed word (the manual gives 40 for all). Without a trap CHK clears N, Z,
+  V and C, which the manual leaves undefined.
 - **Vectors** are used as read, including 0: an exception or interrupt through
   a vector holding 0 jumps to address 0. The uninitialized interrupt vector
   (15) and the spurious interrupt vector (24) are only taken when a device
@@ -205,8 +207,14 @@ is non-maskable.
   Manual Sec 6.3.3, 6.3.4); with `SetIPL` the device always responds.
 - **Opcode dispatch** uses a 64K-entry lookup table indexed by the first
   instruction word for constant-time decode.
-- **Address errors** on word/long access to odd addresses halt the CPU rather
-  than pushing a full exception frame.
+- **Address errors** on word/long access to odd addresses, including a jump
+  to an odd address, abort the instruction at the faulting access and take
+  the address error exception with the 14-byte frame (MC68000 User's Manual
+  Sec 6.3.10). The stacked PC, SR, IR and register side effects are those at
+  the fault. An address error while stacking an address error halts the CPU
+  (double fault).
+- **Interrupts** take 44 clocks (Table 8-14). The placement of the internal
+  clocks around the acknowledge cycle is not validated.
 - **Trace exception** (T flag) is not implemented.
 - **Data registers** are `uint32` internally for cleaner bit manipulation.
 - **No external dependencies** beyond the Go standard library.
@@ -250,6 +258,7 @@ go test -v -run TestSSTRunner -sstpath ~/path/to/m68000/v1 -sststrict
 The runner skips TAS and TRAPV: the corpus is known not to be fully correct
 for these instructions.
 
-Tests that trigger address errors on odd addresses are auto-skipped at the
-individual test level (the emulator halts rather than pushing an exception
-frame). All remaining tests pass.
+Each test compares the final registers, RAM and prefetch queue, the total
+cycle count, and every bus cycle in order (start clock, read or write,
+function code, address, size, data). Address error cases are run like any
+other test. All tests in the non-skipped files pass.

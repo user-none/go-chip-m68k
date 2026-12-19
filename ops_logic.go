@@ -45,40 +45,50 @@ func registerAND() {
 	}
 }
 
+// setDn stores the low sz bits of val in Dn.
+func (c *CPU) setDn(dn uint16, sz size, val uint32) {
+	mask := sz.Mask()
+	c.reg.D[dn] = (c.reg.D[dn] & ^mask) | (val & mask)
+}
+
+// logicToDn finishes a logical <ea>,Dn operation: the result goes to Dn;
+// a long takes the final prefetch then longIdle.
+func (c *CPU) logicToDn(dn uint16, sz size, result uint32, li uint64) {
+	c.setFlagsLogical(result, sz)
+	c.setDn(dn, sz, result)
+	if sz == sizeLong {
+		c.finishIdle(li)
+	}
+}
+
+// logicImmDn finishes a logical immediate operation on Dn: a long takes
+// the final prefetch then 4 internal clocks.
+func (c *CPU) logicImmDn(dn uint16, sz size, result uint32) {
+	c.logicToDn(dn, sz, result, 4)
+}
+
+// logicWriteBack finishes a logical memory operation: final prefetch, then
+// the write (as writeBackRMW).
+func (c *CPU) logicWriteBack(sz size, addr, result uint32) {
+	c.setFlagsLogical(result, sz)
+	c.writeBackRMW(sz, addr, result)
+}
+
 func makeANDtoReg(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
-	isMem := mode >= 2 && !(mode == 7 && reg == 4)
+	li := longIdle(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		result := read(c, sz) & (c.reg.D[dn] & sz.Mask())
-		c.setFlagsLogical(result, sz)
-		mask := sz.Mask()
-		c.reg.D[dn] = (c.reg.D[dn] & ^mask) | (result & mask)
-		if sz != sizeLong {
-			c.cycles += 4 + eaBase
-		} else if isMem {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase + eaLong
-		}
+		c.logicToDn(dn, sz, read(c, sz)&c.reg.D[dn]&sz.Mask(), li)
 	}
 }
 
 func makeANDtoEA(dn, mode, reg uint16) opFunc {
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding(((c.ir >> 6) & 7) - 4)
-		a := addr(c, sz)
-		result := c.readBus(sz, a) & (c.reg.D[dn] & sz.Mask())
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, d&c.reg.D[dn]&sz.Mask())
 	}
 }
 
@@ -105,42 +115,16 @@ func makeANDI(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			var imm uint32
-			if sz == sizeLong {
-				imm = c.fetchPCLong()
-			} else {
-				imm = uint32(c.fetchPC()) & sz.Mask()
-			}
-			result := (c.reg.D[reg] & sz.Mask()) & imm
-			c.setFlagsLogical(result, sz)
-			mask := sz.Mask()
-			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
-			if sz == sizeLong {
-				c.cycles += 16
-			} else {
-				c.cycles += 8
-			}
+			imm := c.fetchImm(sz)
+			c.logicImmDn(reg, sz, c.reg.D[reg]&imm)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		var imm uint32
-		if sz == sizeLong {
-			imm = c.fetchPCLong()
-		} else {
-			imm = uint32(c.fetchPC()) & sz.Mask()
-		}
-		a := addr(c, sz)
-		result := c.readBus(sz, a) & imm
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 20 + eaBase + eaLong
-		} else {
-			c.cycles += 12 + eaBase
-		}
+		imm := c.fetchImm(sz)
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, d&imm)
 	}
 }
 
@@ -176,38 +160,19 @@ func registerOR() {
 
 func makeORtoReg(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
-	isMem := mode >= 2 && !(mode == 7 && reg == 4)
+	li := longIdle(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		result := read(c, sz) | (c.reg.D[dn] & sz.Mask())
-		c.setFlagsLogical(result, sz)
-		mask := sz.Mask()
-		c.reg.D[dn] = (c.reg.D[dn] & ^mask) | (result & mask)
-		if sz != sizeLong {
-			c.cycles += 4 + eaBase
-		} else if isMem {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase + eaLong
-		}
+		c.logicToDn(dn, sz, read(c, sz)|(c.reg.D[dn]&sz.Mask()), li)
 	}
 }
 
 func makeORtoEA(dn, mode, reg uint16) opFunc {
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding(((c.ir >> 6) & 7) - 4)
-		a := addr(c, sz)
-		result := c.readBus(sz, a) | (c.reg.D[dn] & sz.Mask())
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, d|(c.reg.D[dn]&sz.Mask()))
 	}
 }
 
@@ -234,42 +199,16 @@ func makeORI(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			var imm uint32
-			if sz == sizeLong {
-				imm = c.fetchPCLong()
-			} else {
-				imm = uint32(c.fetchPC()) & sz.Mask()
-			}
-			result := (c.reg.D[reg] & sz.Mask()) | imm
-			c.setFlagsLogical(result, sz)
-			mask := sz.Mask()
-			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
-			if sz == sizeLong {
-				c.cycles += 16
-			} else {
-				c.cycles += 8
-			}
+			imm := c.fetchImm(sz)
+			c.logicImmDn(reg, sz, (c.reg.D[reg]&sz.Mask())|imm)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		var imm uint32
-		if sz == sizeLong {
-			imm = c.fetchPCLong()
-		} else {
-			imm = uint32(c.fetchPC()) & sz.Mask()
-		}
-		a := addr(c, sz)
-		result := c.readBus(sz, a) | imm
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 20 + eaBase + eaLong
-		} else {
-			c.cycles += 12 + eaBase
-		}
+		imm := c.fetchImm(sz)
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, d|imm)
 	}
 }
 
@@ -298,30 +237,15 @@ func makeEOR(dn, mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding(((c.ir >> 6) & 7) - 4)
-			result := (c.reg.D[reg] & sz.Mask()) ^ (c.reg.D[dn] & sz.Mask())
-			c.setFlagsLogical(result, sz)
-			mask := sz.Mask()
-			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
-			if sz == sizeLong {
-				c.cycles += 8
-			} else {
-				c.cycles += 4
-			}
+			result := (c.reg.D[reg] ^ c.reg.D[dn]) & sz.Mask()
+			c.logicToDn(reg, sz, result, 4)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding(((c.ir >> 6) & 7) - 4)
-		a := addr(c, sz)
-		result := c.readBus(sz, a) ^ (c.reg.D[dn] & sz.Mask())
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, d^(c.reg.D[dn]&sz.Mask()))
 	}
 }
 
@@ -348,42 +272,16 @@ func makeEORI(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			var imm uint32
-			if sz == sizeLong {
-				imm = c.fetchPCLong()
-			} else {
-				imm = uint32(c.fetchPC()) & sz.Mask()
-			}
-			result := (c.reg.D[reg] & sz.Mask()) ^ imm
-			c.setFlagsLogical(result, sz)
-			mask := sz.Mask()
-			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
-			if sz == sizeLong {
-				c.cycles += 16
-			} else {
-				c.cycles += 8
-			}
+			imm := c.fetchImm(sz)
+			c.logicImmDn(reg, sz, (c.reg.D[reg]&sz.Mask())^imm)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		var imm uint32
-		if sz == sizeLong {
-			imm = c.fetchPCLong()
-		} else {
-			imm = uint32(c.fetchPC()) & sz.Mask()
-		}
-		a := addr(c, sz)
-		result := c.readBus(sz, a) ^ imm
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 20 + eaBase + eaLong
-		} else {
-			c.cycles += 12 + eaBase
-		}
+		imm := c.fetchImm(sz)
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, d^imm)
 	}
 }
 
@@ -410,30 +308,14 @@ func makeNOT(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			result := ^c.reg.D[reg] & sz.Mask()
-			c.setFlagsLogical(result, sz)
-			mask := sz.Mask()
-			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
-			if sz == sizeLong {
-				c.cycles += 6
-			} else {
-				c.cycles += 4
-			}
+			c.logicToDn(reg, sz, ^c.reg.D[reg]&sz.Mask(), 2)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		a := addr(c, sz)
-		result := ^c.readBus(sz, a) & sz.Mask()
-		c.setFlagsLogical(result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		a, d := rmw(c, sz)
+		c.logicWriteBack(sz, a, ^d&sz.Mask())
 	}
 }
 
@@ -461,19 +343,12 @@ func makeTST(mode, reg uint16) opFunc {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
 			c.setFlagsLogical(c.reg.D[reg]&sz.Mask(), sz)
-			c.cycles += 4
 		}
 	}
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		val := read(c, sz)
-		c.setFlagsLogical(val, sz)
-		c.cycles += 4 + eaBase
-		if sz == sizeLong {
-			c.cycles += eaLong
-		}
+		c.setFlagsLogical(read(c, sz), sz)
 	}
 }
 
@@ -502,17 +377,15 @@ func makeTAS(mode, reg uint16) opFunc {
 			val := c.reg.D[reg] & 0xFF
 			c.setFlagsLogical(val, sizeByte)
 			c.reg.D[reg] = (c.reg.D[reg] & 0xFFFFFF00) | (val | 0x80)
-			c.cycles += 4
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
+	// Read, 2 internal clocks, write, then the final prefetch.
 	return func(c *CPU) {
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		c.setFlagsLogical(val, sizeByte)
+		c.idle(2)
 		c.writeBus(sizeByte, a, val|0x80)
-		c.cycles += 10 + eaBase
 	}
 }
 
@@ -579,26 +452,25 @@ func opShiftReg(c *CPU) {
 	val := c.reg.D[dreg] & sz.Mask()
 	result := doShift(c, val, count, dir, typ, sz)
 
-	mask := sz.Mask()
-	c.reg.D[dreg] = (c.reg.D[dreg] & ^mask) | (result & mask)
+	c.setDn(dreg, sz, result)
 
-	c.cycles += 6 + 2*uint64(count)
+	// Final prefetch, then 2 internal clocks per bit shifted plus 2 (4 for
+	// a long).
+	n := 2 + 2*uint64(count)
 	if sz == sizeLong {
-		c.cycles += 2
+		n += 2
 	}
+	c.finishIdle(n)
 }
 
 func makeShiftMem(mode, reg uint16) opFunc {
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		dir := (c.ir >> 8) & 1
 		typ := (c.ir >> 9) & 3
-		a := addr(c, sizeWord)
-		val := c.readBus(sizeWord, a)
+		a, val := rmw(c, sizeWord)
 		result := doShift(c, val, 1, dir, typ, sizeWord)
-		c.writeBus(sizeWord, a, result)
-		c.cycles += 8 + eaBase
+		c.writeBackRMW(sizeWord, a, result)
 	}
 }
 

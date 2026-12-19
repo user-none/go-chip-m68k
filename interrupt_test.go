@@ -71,6 +71,7 @@ func TestSTOPResumesAfterInterrupt(t *testing.T) {
 	bus.Write16(0x1000, 0x4E72) // STOP #$2000
 	bus.Write16(0x1002, 0x2000)
 	bus.Write16(0x2000, 0x4E73) // RTE
+	cpu.loadQueue(0x1000)       // the program is written after SetState
 	cpu.Step()
 	if pc := cpu.Registers().PC; pc != 0x1004 {
 		t.Fatalf("PC after STOP = 0x%06X, want 0x001004", pc)

@@ -18,9 +18,8 @@ func registerNOP() {
 	opcodeTable[0x4E71] = opNOP
 }
 
-func opNOP(c *CPU) {
-	c.cycles += 4
-}
+// opNOP: the final prefetch only (`p`).
+func opNOP(c *CPU) {}
 
 // --- STOP ---
 
@@ -34,12 +33,12 @@ func opSTOP(c *CPU) {
 		return
 	}
 
-	imm := c.fetchPC()
-	c.setSR(imm)
+	// The SR is loaded from irc, then 4 internal clocks with no bus cycle;
+	// the queue is not refilled.
+	c.setSR(c.irc)
+	c.idle(4)
 	c.stopped = true
-	// PC is left at the instruction after STOP, which is the return
-	// address pushed when an interrupt resumes execution.
-	c.cycles += 4
+	c.npDone = true
 }
 
 // --- RESET ---
@@ -54,8 +53,10 @@ func opRESET(c *CPU) {
 		return
 	}
 
+	// `128K p` (Table 8-12 132 total). When the reset line is asserted
+	// within the 128 clocks is not verified.
 	c.bus.Reset()
-	c.cycles += 132
+	c.idle(128)
 }
 
 // --- TRAP ---
@@ -80,10 +81,9 @@ func registerTRAPV() {
 }
 
 func opTRAPV(c *CPU) {
+	// No trap: the final prefetch only.
 	if c.reg.SR&flagV != 0 {
 		c.exception(vecTRAPV)
-	} else {
-		c.cycles += 4
 	}
 }
 
@@ -96,15 +96,17 @@ func registerLINK() {
 	}
 }
 
+// opLINK: `p w w p`: the displacement word, then An (A7 before the
+// decrement for LINK A7) pushed high word first.
 func opLINK(c *CPU) {
 	an := c.ir & 7
 	disp := int16(c.fetchPC())
 
-	c.pushLong(c.reg.A[an])
+	v := c.reg.A[an]
+	c.reg.A[7] -= 4
+	c.writeBus(sizeLong, c.reg.A[7], v)
 	c.reg.A[an] = c.reg.A[7]
 	c.reg.A[7] = uint32(int32(c.reg.A[7]) + int32(disp))
-
-	c.cycles += 16
 }
 
 // --- UNLK ---
@@ -116,12 +118,14 @@ func registerUNLK() {
 	}
 }
 
+// opUNLK: `r r p`. The long is read at An before A7 changes: an address
+// error stacks the prefetch address and leaves A7 and An unchanged.
 func opUNLK(c *CPU) {
 	an := c.ir & 7
-	c.reg.A[7] = c.reg.A[an]
-	c.reg.A[an] = c.popLong()
-
-	c.cycles += 12
+	c.faultPC = c.au
+	v := c.readBus(sizeLong, c.reg.A[an])
+	c.reg.A[7] = c.reg.A[an] + 4
+	c.reg.A[an] = v
 }
 
 // --- MOVE to/from SR, MOVE to/from CCR ---
@@ -177,38 +181,43 @@ func registerMoveToFromSR() {
 	}
 }
 
+// makeMOVEfromSR: Dn `p 2K`; memory reads the operand before writing it:
+// RMW pattern `<ea read> p w`.
 func makeMOVEfromSR(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			c.reg.D[reg] = (c.reg.D[reg] & 0xFFFF0000) | uint32(c.reg.SR)
-			c.cycles += 6
+			c.finishIdle(2)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
-		a := addr(c, sizeWord)
-		c.writeBus(sizeWord, a, uint32(c.reg.SR))
-		c.cycles += 8 + eaBase
+		a, _ := rmw(c, sizeWord)
+		c.writeBackRMW(sizeWord, a, uint32(c.reg.SR))
 	}
 }
 
+// reloadQueue ends an instruction that changes the SR: 4 internal clocks,
+// then the queue is read again from the next instruction (`4K p p`), in
+// the mode of the new SR.
+func (c *CPU) reloadQueue() {
+	c.idle(4)
+	c.jump(c.reg.PC)
+}
+
+// makeMOVEtoCCR: `<ea read> 4K p p`.
 func makeMOVEtoCCR(mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		val := read(c, sizeWord)
 		c.setCCR(uint8(val))
-		c.cycles += 12 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
+		c.reloadQueue()
 	}
 }
 
+// makeMOVEtoSR: `<ea read> 4K p p`.
 func makeMOVEtoSR(mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		if !c.supervisor() {
 			c.exception(vecPrivilegeViolation)
@@ -216,13 +225,11 @@ func makeMOVEtoSR(mode, reg uint16) opFunc {
 		}
 		val := read(c, sizeWord)
 		c.setSR(uint16(val))
-		c.cycles += 12 + eaBase
-		if sizeWord == sizeLong {
-			c.cycles += eaLong
-		}
+		c.reloadQueue()
 	}
 }
 
+// opMOVEtoUSP: the final prefetch only (`p`).
 func opMOVEtoUSP(c *CPU) {
 	if !c.supervisor() {
 		c.exception(vecPrivilegeViolation)
@@ -230,9 +237,9 @@ func opMOVEtoUSP(c *CPU) {
 	}
 	an := c.ir & 7
 	c.reg.USP = c.reg.A[an]
-	c.cycles += 4
 }
 
+// opMOVEfromUSP: the final prefetch only (`p`).
 func opMOVEfromUSP(c *CPU) {
 	if !c.supervisor() {
 		c.exception(vecPrivilegeViolation)
@@ -240,7 +247,6 @@ func opMOVEfromUSP(c *CPU) {
 	}
 	an := c.ir & 7
 	c.reg.A[an] = c.reg.USP
-	c.cycles += 4
 }
 
 // --- ANDI/ORI/EORI to CCR and SR ---
@@ -260,10 +266,14 @@ func registerAndiOriEoriSRCCR() {
 	opcodeTable[0x0A7C] = opEORItoSR
 }
 
+// ANDI, ORI and EORI to CCR and SR: the immediate word, 8 internal clocks,
+// then the queue read again (`p 8K p p`).
+
 func opANDItoCCR(c *CPU) {
 	imm := c.fetchPC()
 	c.setCCR(uint8(c.reg.SR) & uint8(imm))
-	c.cycles += 20
+	c.idle(4)
+	c.reloadQueue()
 }
 
 func opANDItoSR(c *CPU) {
@@ -273,13 +283,15 @@ func opANDItoSR(c *CPU) {
 	}
 	imm := c.fetchPC()
 	c.setSR(c.reg.SR & imm)
-	c.cycles += 20
+	c.idle(4)
+	c.reloadQueue()
 }
 
 func opORItoCCR(c *CPU) {
 	imm := c.fetchPC()
 	c.setCCR(uint8(c.reg.SR) | uint8(imm))
-	c.cycles += 20
+	c.idle(4)
+	c.reloadQueue()
 }
 
 func opORItoSR(c *CPU) {
@@ -289,13 +301,15 @@ func opORItoSR(c *CPU) {
 	}
 	imm := c.fetchPC()
 	c.setSR(c.reg.SR | imm)
-	c.cycles += 20
+	c.idle(4)
+	c.reloadQueue()
 }
 
 func opEORItoCCR(c *CPU) {
 	imm := c.fetchPC()
 	c.setCCR(uint8(c.reg.SR) ^ uint8(imm))
-	c.cycles += 20
+	c.idle(4)
+	c.reloadQueue()
 }
 
 func opEORItoSR(c *CPU) {
@@ -305,5 +319,6 @@ func opEORItoSR(c *CPU) {
 	}
 	imm := c.fetchPC()
 	c.setSR(c.reg.SR ^ imm)
-	c.cycles += 20
+	c.idle(4)
+	c.reloadQueue()
 }

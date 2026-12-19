@@ -27,21 +27,19 @@ func opABCDreg(c *CPU) {
 	result := bcdAdd(c, s, d)
 	c.reg.D[rx] = (c.reg.D[rx] & 0xFFFFFF00) | (result & 0xFF)
 
-	c.cycles += 6
+	// p 2K.
+	c.finishIdle(2)
 }
 
+// opABCDmem: 2K, -(Ay) read, -(Ax) read, final prefetch, write, the same
+// sequence as the ADDX byte memory form.
 func opABCDmem(c *CPU) {
 	rx := (c.ir >> 9) & 7
 	ry := c.ir & 7
 
-	src := c.resolveEA(4, uint8(ry), sizeByte) // -(Ay)
-	s := src.read(c, sizeByte)
-	dst := c.resolveEA(4, uint8(rx), sizeByte) // -(Ax)
-	d := dst.read(c, sizeByte)
+	s, d := c.readXOperands(rx, ry, sizeByte)
 	result := bcdAdd(c, s, d)
-	dst.write(c, sizeByte, result)
-
-	c.cycles += 18
+	c.writeXResult(rx, sizeByte, result)
 }
 
 func bcdAdd(c *CPU, s, d uint32) uint32 {
@@ -106,21 +104,18 @@ func opSBCDreg(c *CPU) {
 	result := bcdSub(c, s, d)
 	c.reg.D[rx] = (c.reg.D[rx] & 0xFFFFFF00) | (result & 0xFF)
 
-	c.cycles += 6
+	// p 2K.
+	c.finishIdle(2)
 }
 
+// opSBCDmem: same bus sequence as opABCDmem.
 func opSBCDmem(c *CPU) {
 	rx := (c.ir >> 9) & 7
 	ry := c.ir & 7
 
-	src := c.resolveEA(4, uint8(ry), sizeByte)
-	s := src.read(c, sizeByte)
-	dst := c.resolveEA(4, uint8(rx), sizeByte)
-	d := dst.read(c, sizeByte)
+	s, d := c.readXOperands(rx, ry, sizeByte)
 	result := bcdSub(c, s, d)
-	dst.write(c, sizeByte, result)
-
-	c.cycles += 18
+	c.writeXResult(rx, sizeByte, result)
 }
 
 func bcdSub(c *CPU, s, d uint32) uint32 {
@@ -190,16 +185,15 @@ func makeNBCD(mode, reg uint16) opFunc {
 			d := c.reg.D[reg] & 0xFF
 			result := bcdSub(c, d, 0)
 			c.reg.D[reg] = (c.reg.D[reg] & 0xFFFFFF00) | (result & 0xFF)
-			c.cycles += 6
+			// p 2K.
+			c.finishIdle(2)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	// Memory: read-modify-write, <ea read> p w.
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
-		a := addr(c, sizeByte)
-		d := c.readBus(sizeByte, a)
+		a, d := rmw(c, sizeByte)
 		result := bcdSub(c, d, 0)
-		c.writeBus(sizeByte, a, result)
-		c.cycles += 8 + eaBase
+		c.writeBackRMW(sizeByte, a, result)
 	}
 }

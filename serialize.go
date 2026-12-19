@@ -6,11 +6,11 @@ import (
 )
 
 // cpuSerializeVersion is incremented whenever the binary layout changes.
-const cpuSerializeVersion = 1
+const cpuSerializeVersion = 2
 
 // SerializeSize is the number of bytes produced by CPU.Serialize.
 // Update this constant whenever the binary layout changes.
-const SerializeSize = 104
+const SerializeSize = 112
 
 // Serialize writes the full CPU state into buf, which must be at least
 // SerializeSize bytes. Returns an error if the buffer is too small.
@@ -70,6 +70,14 @@ func (c *CPU) Serialize(buf []byte) error {
 	off += 2
 
 	be.PutUint32(buf[off:], uint32(int32(c.deficit)))
+	off += 4
+
+	// Prefetch queue (version 2).
+	be.PutUint16(buf[off:], c.irq)
+	off += 2
+	be.PutUint16(buf[off:], c.irc)
+	off += 2
+	be.PutUint32(buf[off:], c.au)
 	return nil
 }
 
@@ -139,5 +147,12 @@ func (c *CPU) Deserialize(buf []byte) error {
 	off += 2
 
 	c.deficit = int(int32(be.Uint32(buf[off:])))
+	off += 4
+
+	c.irq = be.Uint16(buf[off:])
+	off += 2
+	c.irc = be.Uint16(buf[off:])
+	off += 2
+	c.au = be.Uint32(buf[off:])
 	return nil
 }

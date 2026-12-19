@@ -790,69 +790,57 @@ func TestInstructionCycles(t *testing.T) {
 }
 
 func TestAddressError(t *testing.T) {
-	t.Run("word read from odd address halts", func(t *testing.T) {
-		bus := &testBus{}
-		cpu := &CPU{bus: bus}
+	// A word or long access to an odd address takes the address error
+	// exception (vector 3) with a 14-byte frame: status word, access
+	// address, IR, SR, PC (M68000 User's Manual Sec 6.3.10).
+	accesses := []struct {
+		name   string
+		opcode uint16
+		read   bool
+	}{
+		{"word read", 0x3010, true},   // MOVE.W (A0),D0
+		{"long read", 0x2010, true},   // MOVE.L (A0),D0
+		{"word write", 0x3080, false}, // MOVE.W D0,(A0)
+		{"long write", 0x2080, false}, // MOVE.L D0,(A0)
+	}
+	for _, tt := range accesses {
+		t.Run(tt.name+" from odd address takes the exception", func(t *testing.T) {
+			bus := &testBus{}
+			cpu := &CPU{bus: bus}
+			pc := uint32(0x1000)
+			writeWord(bus, pc, tt.opcode)
+			bus.Write32(vecAddressError*4, 0x3000)
+			writeWord(bus, 0x3000, 0x4E71)
 
-		// MOVE.W (A0), D0 — opcode 0x3010
-		pc := uint32(0x1000)
-		writeWord(bus, pc, 0x3010)
+			cpu.SetState(Registers{D: [8]uint32{0x12345678}, A: [8]uint32{0x2001}, PC: pc, SR: 0x2700, SSP: 0x10000})
+			cpu.Step()
 
-		cpu.SetState(Registers{A: [8]uint32{0x2001}, PC: pc, SR: 0x2700, SSP: 0x10000})
-		cpu.Step()
-
-		if !cpu.Halted() {
-			t.Errorf("expected CPU to be halted after word read from odd address")
-		}
-	})
-
-	t.Run("long read from odd address halts", func(t *testing.T) {
-		bus := &testBus{}
-		cpu := &CPU{bus: bus}
-
-		// MOVE.L (A0), D0 — opcode 0x2010
-		pc := uint32(0x1000)
-		writeWord(bus, pc, 0x2010)
-
-		cpu.SetState(Registers{A: [8]uint32{0x2001}, PC: pc, SR: 0x2700, SSP: 0x10000})
-		cpu.Step()
-
-		if !cpu.Halted() {
-			t.Errorf("expected CPU to be halted after long read from odd address")
-		}
-	})
-
-	t.Run("word write to odd address halts", func(t *testing.T) {
-		bus := &testBus{}
-		cpu := &CPU{bus: bus}
-
-		// MOVE.W D0, (A0) — opcode 0x3080
-		pc := uint32(0x1000)
-		writeWord(bus, pc, 0x3080)
-
-		cpu.SetState(Registers{D: [8]uint32{0x1234}, A: [8]uint32{0x2001}, PC: pc, SR: 0x2700, SSP: 0x10000})
-		cpu.Step()
-
-		if !cpu.Halted() {
-			t.Errorf("expected CPU to be halted after word write to odd address")
-		}
-	})
-
-	t.Run("long write to odd address halts", func(t *testing.T) {
-		bus := &testBus{}
-		cpu := &CPU{bus: bus}
-
-		// MOVE.L D0, (A0) — opcode 0x2080
-		pc := uint32(0x1000)
-		writeWord(bus, pc, 0x2080)
-
-		cpu.SetState(Registers{D: [8]uint32{0x12345678}, A: [8]uint32{0x2001}, PC: pc, SR: 0x2700, SSP: 0x10000})
-		cpu.Step()
-
-		if !cpu.Halted() {
-			t.Errorf("expected CPU to be halted after long write to odd address")
-		}
-	})
+			if cpu.Halted() {
+				t.Fatal("CPU halted")
+			}
+			reg := cpu.Registers()
+			if reg.PC != 0x3000 {
+				t.Errorf("PC = 0x%06X, want handler 0x003000", reg.PC)
+			}
+			sp := reg.A[7]
+			if sp != 0x10000-14 {
+				t.Fatalf("SSP = 0x%06X, want 0x%06X", sp, 0x10000-14)
+			}
+			if addr := bus.Read32(sp + 2); addr != 0x2001 {
+				t.Errorf("stacked access address = 0x%08X, want 0x00002001", addr)
+			}
+			status := bus.Read16(sp)
+			if gotRead := status&0x10 != 0; gotRead != tt.read {
+				t.Errorf("status R/W = %t, want %t (status 0x%04X)", gotRead, tt.read, status)
+			}
+			if ir := bus.Read16(sp + 6); ir != tt.opcode {
+				t.Errorf("stacked IR = 0x%04X, want 0x%04X", ir, tt.opcode)
+			}
+			if sr := bus.Read16(sp + 8); sr&0x2000 == 0 || reg.SR&0x2000 == 0 {
+				t.Errorf("stacked SR 0x%04X / SR 0x%04X: want supervisor", sr, reg.SR)
+			}
+		})
+	}
 
 	t.Run("byte read from odd address works", func(t *testing.T) {
 		bus := &testBus{}
@@ -894,22 +882,26 @@ func TestAddressError(t *testing.T) {
 		}
 	})
 
-	t.Run("odd PC halts", func(t *testing.T) {
+	t.Run("jump to odd address takes the exception", func(t *testing.T) {
 		bus := &testBus{}
 		cpu := &CPU{bus: bus}
 
-		// Put a NOP at address 0x1000 in case fetch reaches there
-		writeWord(bus, 0x1000, 0x4E71)
+		// JMP (A0) with A0 odd: the fetch at the target faults.
+		writeWord(bus, 0x1000, 0x4ED0)
+		bus.Write32(vecAddressError*4, 0x3000)
+		writeWord(bus, 0x3000, 0x4E71)
 
-		// Set PC to an odd address
-		cpu.SetState(Registers{PC: 0x1001, SR: 0x2700, SSP: 0x10000})
-		cycles := cpu.Step()
+		cpu.SetState(Registers{A: [8]uint32{0x2001}, PC: 0x1000, SR: 0x2700, SSP: 0x10000})
+		cpu.Step()
 
-		if !cpu.Halted() {
-			t.Errorf("expected CPU to be halted with odd PC")
+		if cpu.Halted() {
+			t.Fatal("CPU halted")
 		}
-		if cycles != 0 {
-			t.Errorf("Step() returned %d cycles, want 0 for halted CPU", cycles)
+		if pc := cpu.Registers().PC; pc != 0x3000 {
+			t.Errorf("PC = 0x%06X, want handler 0x003000", pc)
+		}
+		if addr := bus.Read32(0x10000 - 14 + 2); addr != 0x2001 {
+			t.Errorf("stacked access address = 0x%08X, want 0x00002001", addr)
 		}
 	})
 
@@ -929,8 +921,9 @@ func TestAddressError(t *testing.T) {
 		pc := uint32(0x1000)
 		writeWord(bus, pc, 0x4AFC)
 
-		// SSP is odd — the exception push (pushLong/pushWord) will try
-		// to write to an odd address, triggering the alignment check.
+		// SSP is odd: the illegal instruction exception's stacking write
+		// faults, and the address error exception's own stacking faults
+		// again (double fault), which halts the CPU.
 		cpu.SetState(Registers{PC: pc, SR: 0x2700, SSP: 0x10001})
 		cpu.Step()
 
@@ -1088,11 +1081,15 @@ func TestStepCycles(t *testing.T) {
 	})
 
 	t.Run("halted CPU returns zero", func(t *testing.T) {
-		cpu, _ := newNOPCPU(1)
+		cpu, bus := newNOPCPU(1)
 
-		// Set PC to odd address to trigger halt
-		cpu.SetState(Registers{PC: 0x1001, SR: 0x2700, SSP: 0x10000})
+		// ILLEGAL with an odd SSP: a double fault halts the CPU.
+		writeWord(bus, 0x1000, 0x4AFC)
+		cpu.SetState(Registers{PC: 0x1000, SR: 0x2700, SSP: 0x10001})
 		cpu.Step()
+		if !cpu.Halted() {
+			t.Fatal("CPU did not halt")
+		}
 
 		cycles := cpu.StepCycles(100)
 		if cycles != 0 {
@@ -1179,6 +1176,7 @@ func TestStopped(t *testing.T) {
 	cpu, bus := setIPLCPU(0x2000)
 	bus.Write16(0x1000, 0x4E72) // STOP #$2000
 	bus.Write16(0x1002, 0x2000)
+	cpu.loadQueue(0x1000) // the program is written after SetState
 	if cpu.Stopped() {
 		t.Fatal("Stopped() = true before STOP")
 	}

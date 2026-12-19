@@ -22,25 +22,23 @@ func (c *CPU) processInterrupt() {
 	vec := c.pendingVec
 	c.pendingIPL = 0
 	c.pendingVec = nil
+	c.stopped = false
+
+	// Table 8-14 gives 44 clocks with the acknowledge cycle taking 4. No
+	// source places the internal clocks: 6 before the acknowledge cycle
+	// and 4 after it are not validated; the stacking and vector sequence
+	// is that of the other exceptions.
+	pushPC := c.reg.PC
+	c.idle(6)
+	c.fc = fcInterruptAck
 	if c.ack != nil {
 		c.ack.AcknowledgeInterrupt(level)
 	}
+	c.idle(busCycleClocks + 4)
 
-	oldSR := c.reg.SR
-
-	// Enter supervisor mode, clear trace, set interrupt mask to this level
-	if c.reg.SR&flagS == 0 {
-		c.reg.USP = c.reg.A[7]
-		c.reg.A[7] = c.reg.SSP
-	}
-	c.reg.SR = (c.reg.SR | flagS) & ^flagT
+	oldSR := c.enterSupervisor()
 	c.reg.SR = (c.reg.SR & 0xF8FF) | uint16(level)<<8
 
-	// Push return frame
-	c.pushLong(c.reg.PC)
-	c.pushWord(oldSR)
-
-	// Determine vector number
 	var vectorNum uint8
 	if vec != nil {
 		vectorNum = *vec
@@ -48,11 +46,8 @@ func (c *CPU) processInterrupt() {
 		vectorNum = 24 + level // auto-vector
 	}
 
-	// Read the handler address. A vector holding 0 is used as is: the
-	// spurious interrupt vector is only taken when no device responds to
-	// the acknowledge (M68000 User's Manual Sec 6.3.4).
-	c.reg.PC = c.readBus(sizeLong, uint32(vectorNum)*4)
-
-	c.stopped = false
-	c.cycles += 44
+	// A vector holding 0 is used as is: the spurious interrupt vector is
+	// only taken when no device responds to the acknowledge (M68000 User's
+	// Manual Sec 6.3.4).
+	c.stackException(int(vectorNum), pushPC, oldSR)
 }

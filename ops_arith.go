@@ -41,6 +41,75 @@ func sizeEncoding(bits uint16) size {
 	return 0
 }
 
+// eaRMWFunc reads a memory operand that is written back and returns its
+// address and value.
+type eaRMWFunc func(c *CPU, sz size) (addr, val uint32)
+
+// makeEARMW returns a closure that computes a memory operand address and
+// reads the operand, for instructions that write the result back to it.
+// Internal clocks, extension words, increments and the PC stacked by an
+// address error on the read follow makeEARead. Valid for the memory
+// alterable modes.
+func makeEARMW(mode, reg uint16) eaRMWFunc {
+	switch mode {
+	case 2:
+		return func(c *CPU, sz size) (uint32, uint32) {
+			a := c.reg.A[reg]
+			return a, c.readBus(sz, a)
+		}
+	case 3:
+		return func(c *CPU, sz size) (uint32, uint32) {
+			a := c.reg.A[reg]
+			if sz != sizeLong {
+				c.reg.A[reg] += incSize(reg, sz)
+				return a, c.readBus(sz, a)
+			}
+			v := c.readBus(sz, a)
+			c.reg.A[reg] += 4
+			return a, v
+		}
+	case 4:
+		return func(c *CPU, sz size) (uint32, uint32) {
+			c.idle(2)
+			if sz != sizeLong {
+				c.faultPC = c.au
+			}
+			c.reg.A[reg] -= incSize(reg, sz)
+			a := c.reg.A[reg]
+			return a, c.readBus(sz, a)
+		}
+	case 5:
+		return func(c *CPU, sz size) (uint32, uint32) {
+			disp := int16(c.fetchPC())
+			a := uint32(int32(c.reg.A[reg]) + int32(disp))
+			return a, c.readBus(sz, a)
+		}
+	case 6:
+		return func(c *CPU, sz size) (uint32, uint32) {
+			c.idle(2)
+			ext := c.fetchPC()
+			a := c.calcIndex(c.reg.A[reg], ext)
+			return a, c.readBus(sz, a)
+		}
+	case 7:
+		switch reg {
+		case 0:
+			return func(c *CPU, sz size) (uint32, uint32) {
+				a := uint32(int32(int16(c.fetchPC())))
+				c.faultPC = c.au - 2
+				return a, c.readBus(sz, a)
+			}
+		case 1:
+			return func(c *CPU, sz size) (uint32, uint32) {
+				a := c.fetchPCLong()
+				c.faultPC = c.au - 2
+				return a, c.readBus(sz, a)
+			}
+		}
+	}
+	return nil
+}
+
 // --- ADD ---
 
 // registerADD registers ADD <ea>,Dn and ADD Dn,<ea>.
@@ -78,10 +147,38 @@ func registerADD() {
 	}
 }
 
+// isMemSource reports whether a source mode reads memory (not a register
+// or immediate).
+func isMemSource(mode, reg uint16) bool {
+	return mode >= 2 && !(mode == 7 && reg == 4)
+}
+
+// longIdle returns the internal clocks after the final prefetch of a long
+// operation into a register: 2 with a memory source, 4 with a register or
+// immediate source.
+func longIdle(mode, reg uint16) uint64 {
+	if isMemSource(mode, reg) {
+		return 2
+	}
+	return 4
+}
+
+// finishIdle makes the final prefetch, then n internal clocks.
+func (c *CPU) finishIdle(n uint64) {
+	c.prefetchNext()
+	c.idle(n)
+}
+
+// writeBackRMW makes the final prefetch, then writes a read-modify-write
+// result back, a long low word first.
+func (c *CPU) writeBackRMW(sz size, addr, val uint32) {
+	c.prefetchNext()
+	c.writeBusLowFirst(sz, addr, val)
+}
+
 func makeADDtoReg(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
-	isMem := mode >= 2 && !(mode == 7 && reg == 4)
+	li := longIdle(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
 		s := read(c, sz)
@@ -90,32 +187,21 @@ func makeADDtoReg(dn, mode, reg uint16) opFunc {
 		c.setFlagsAdd(s, d, result, sz)
 		mask := sz.Mask()
 		c.reg.D[dn] = (c.reg.D[dn] & ^mask) | (result & mask)
-		if sz != sizeLong {
-			c.cycles += 4 + eaBase
-		} else if isMem {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase + eaLong
+		if sz == sizeLong {
+			c.finishIdle(li)
 		}
 	}
 }
 
 func makeADDtoEA(dn, mode, reg uint16) opFunc {
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding(((c.ir >> 6) & 7) - 4)
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		a, d := rmw(c, sz)
 		s := c.reg.D[dn] & sz.Mask()
 		result := s + d
 		c.setFlagsAdd(s, d, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -137,10 +223,17 @@ func registerADDA() {
 	}
 }
 
+// addaIdle returns the internal clocks after the final prefetch of ADDA
+// and SUBA: 4 for a word, as for a long from a register or immediate.
+func addaIdle(sz size, mode, reg uint16) uint64 {
+	if sz == sizeWord {
+		return 4
+	}
+	return longIdle(mode, reg)
+}
+
 func makeADDA(an, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
-	isMem := mode >= 2 && !(mode == 7 && reg == 4)
 	return func(c *CPU) {
 		sz := sizeWord
 		if (c.ir>>6)&7 == 7 {
@@ -152,14 +245,7 @@ func makeADDA(an, mode, reg uint16) opFunc {
 		}
 		c.reg.A[an] += val
 		// ADDA does not affect condition codes
-		if sz == sizeLong && isMem {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-			if sz == sizeLong {
-				c.cycles += eaLong
-			}
-		}
+		c.finishIdle(addaIdle(sz, mode, reg))
 	}
 }
 
@@ -182,48 +268,43 @@ func registerADDI() {
 	}
 }
 
+// fetchImm takes the immediate operand of an immediate instruction from
+// the instruction stream. An address error after it stacks the address
+// past the immediate.
+func (c *CPU) fetchImm(sz size) uint32 {
+	var v uint32
+	if sz == sizeLong {
+		v = c.fetchPCLong()
+	} else {
+		v = uint32(c.fetchPC()) & sz.Mask()
+	}
+	c.faultPC = c.au - 2
+	return v
+}
+
 func makeADDI(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			var imm uint32
-			if sz == sizeLong {
-				imm = c.fetchPCLong()
-			} else {
-				imm = uint32(c.fetchPC()) & sz.Mask()
-			}
+			imm := c.fetchImm(sz)
 			d := c.reg.D[reg] & sz.Mask()
 			result := imm + d
 			c.setFlagsAdd(imm, d, result, sz)
 			mask := sz.Mask()
 			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
 			if sz == sizeLong {
-				c.cycles += 16
-			} else {
-				c.cycles += 8
+				c.finishIdle(4)
 			}
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		var imm uint32
-		if sz == sizeLong {
-			imm = c.fetchPCLong()
-		} else {
-			imm = uint32(c.fetchPC()) & sz.Mask()
-		}
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		imm := c.fetchImm(sz)
+		a, d := rmw(c, sz)
 		result := imm + d
 		c.setFlagsAdd(imm, d, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 20 + eaBase + eaLong
-		} else {
-			c.cycles += 12 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -263,9 +344,7 @@ func makeADDQ(data, mode, reg uint16) opFunc {
 			mask := sz.Mask()
 			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
 			if sz == sizeLong {
-				c.cycles += 8
-			} else {
-				c.cycles += 4
+				c.finishIdle(4)
 			}
 		}
 	}
@@ -273,23 +352,16 @@ func makeADDQ(data, mode, reg uint16) opFunc {
 		return func(c *CPU) {
 			// ADDQ to An: always 32-bit, no flags
 			c.reg.A[reg] += imm
-			c.cycles += 8
+			c.finishIdle(4)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		a, d := rmw(c, sz)
 		result := imm + d
 		c.setFlagsAdd(imm, d, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -331,10 +403,52 @@ func opADDXreg(c *CPU) {
 	mask := sz.Mask()
 	c.reg.D[rx] = (c.reg.D[rx] & ^mask) | (result & mask)
 
-	c.cycles += 4
 	if sz == sizeLong {
-		c.cycles += 4
+		c.finishIdle(4)
 	}
+}
+
+// readPredec reads a -(An) operand of ADDX, SUBX. A byte or word
+// decrements An before the read. A long is read low word first and An is
+// decremented after both words, so a faulting read leaves An.
+func (c *CPU) readPredec(r uint16, sz size) uint32 {
+	if sz != sizeLong {
+		c.reg.A[r] -= incSize(r, sz)
+		return c.readBus(sz, c.reg.A[r])
+	}
+	a := c.reg.A[r]
+	fc := c.fcData()
+	lo := c.read16(a-2, fc, false)
+	hi := c.read16(a-4, fc, false)
+	c.reg.A[r] = a - 4
+	return uint32(hi)<<16 | uint32(lo)
+}
+
+// readXOperands reads the -(Ay) source and -(Ax) destination of the ADDX,
+// SUBX memory form after 2 internal clocks. An address error stacks the
+// prefetch address.
+func (c *CPU) readXOperands(rx, ry uint16, sz size) (s, d uint32) {
+	c.idle(2)
+	c.faultPC = c.au
+	s = c.readPredec(ry, sz)
+	d = c.readPredec(rx, sz)
+	return s, d
+}
+
+// writeXResult writes the ADDX, SUBX memory result to (Ax). A long writes
+// the low word, makes the final prefetch, then writes the high word; a
+// byte or word makes the final prefetch before the write.
+func (c *CPU) writeXResult(rx uint16, sz size, val uint32) {
+	a := c.reg.A[rx]
+	if sz != sizeLong {
+		c.prefetchNext()
+		c.writeBus(sz, a, val)
+		return
+	}
+	fc := c.fcData()
+	c.write16(a+2, uint16(val), fc)
+	c.prefetchNext()
+	c.write16(a, uint16(val>>16), fc)
 }
 
 func opADDXmem(c *CPU) {
@@ -342,10 +456,7 @@ func opADDXmem(c *CPU) {
 	sz := sizeEncoding((c.ir >> 6) & 3)
 	ry := c.ir & 7
 
-	src := c.resolveEA(4, uint8(ry), sz) // -(Ay)
-	s := src.read(c, sz)
-	dst := c.resolveEA(4, uint8(rx), sz) // -(Ax)
-	d := dst.read(c, sz)
+	s, d := c.readXOperands(rx, ry, sz)
 	x := uint32(0)
 	if c.reg.SR&flagX != 0 {
 		x = 1
@@ -358,12 +469,7 @@ func opADDXmem(c *CPU) {
 		c.reg.SR = (c.reg.SR &^ flagZ) | oldZ
 	}
 
-	dst.write(c, sz, result)
-	if sz == sizeLong {
-		c.cycles += 30
-	} else {
-		c.cycles += 18
-	}
+	c.writeXResult(rx, sz, result)
 }
 
 // --- SUB ---
@@ -400,8 +506,7 @@ func registerSUB() {
 
 func makeSUBtoReg(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
-	isMem := mode >= 2 && !(mode == 7 && reg == 4)
+	li := longIdle(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
 		s := read(c, sz)
@@ -410,32 +515,21 @@ func makeSUBtoReg(dn, mode, reg uint16) opFunc {
 		c.setFlagsSub(s, d, result, sz)
 		mask := sz.Mask()
 		c.reg.D[dn] = (c.reg.D[dn] & ^mask) | (result & mask)
-		if sz != sizeLong {
-			c.cycles += 4 + eaBase
-		} else if isMem {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase + eaLong
+		if sz == sizeLong {
+			c.finishIdle(li)
 		}
 	}
 }
 
 func makeSUBtoEA(dn, mode, reg uint16) opFunc {
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding(((c.ir >> 6) & 7) - 4)
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		a, d := rmw(c, sz)
 		s := c.reg.D[dn] & sz.Mask()
 		result := d - s
 		c.setFlagsSub(s, d, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -459,8 +553,6 @@ func registerSUBA() {
 
 func makeSUBA(an, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
-	isMem := mode >= 2 && !(mode == 7 && reg == 4)
 	return func(c *CPU) {
 		sz := sizeWord
 		if (c.ir>>6)&7 == 7 {
@@ -471,14 +563,7 @@ func makeSUBA(an, mode, reg uint16) opFunc {
 			val = uint32(int32(int16(val)))
 		}
 		c.reg.A[an] -= val
-		if sz == sizeLong && isMem {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-			if sz == sizeLong {
-				c.cycles += eaLong
-			}
-		}
+		c.finishIdle(addaIdle(sz, mode, reg))
 	}
 }
 
@@ -505,44 +590,25 @@ func makeSUBI(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			var imm uint32
-			if sz == sizeLong {
-				imm = c.fetchPCLong()
-			} else {
-				imm = uint32(c.fetchPC()) & sz.Mask()
-			}
+			imm := c.fetchImm(sz)
 			d := c.reg.D[reg] & sz.Mask()
 			result := d - imm
 			c.setFlagsSub(imm, d, result, sz)
 			mask := sz.Mask()
 			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
 			if sz == sizeLong {
-				c.cycles += 16
-			} else {
-				c.cycles += 8
+				c.finishIdle(4)
 			}
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		var imm uint32
-		if sz == sizeLong {
-			imm = c.fetchPCLong()
-		} else {
-			imm = uint32(c.fetchPC()) & sz.Mask()
-		}
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		imm := c.fetchImm(sz)
+		a, d := rmw(c, sz)
 		result := d - imm
 		c.setFlagsSub(imm, d, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 20 + eaBase + eaLong
-		} else {
-			c.cycles += 12 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -581,32 +647,23 @@ func makeSUBQ(data, mode, reg uint16) opFunc {
 			mask := sz.Mask()
 			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
 			if sz == sizeLong {
-				c.cycles += 8
-			} else {
-				c.cycles += 4
+				c.finishIdle(4)
 			}
 		}
 	}
 	if mode == 1 {
 		return func(c *CPU) {
 			c.reg.A[reg] -= imm
-			c.cycles += 8
+			c.finishIdle(4)
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		a, d := rmw(c, sz)
 		result := d - imm
 		c.setFlagsSub(imm, d, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -646,9 +703,8 @@ func opSUBXreg(c *CPU) {
 	mask := sz.Mask()
 	c.reg.D[rx] = (c.reg.D[rx] & ^mask) | (result & mask)
 
-	c.cycles += 4
 	if sz == sizeLong {
-		c.cycles += 4
+		c.finishIdle(4)
 	}
 }
 
@@ -657,10 +713,7 @@ func opSUBXmem(c *CPU) {
 	sz := sizeEncoding((c.ir >> 6) & 3)
 	ry := c.ir & 7
 
-	src := c.resolveEA(4, uint8(ry), sz)
-	s := src.read(c, sz)
-	dst := c.resolveEA(4, uint8(rx), sz)
-	d := dst.read(c, sz)
+	s, d := c.readXOperands(rx, ry, sz)
 	x := uint32(0)
 	if c.reg.SR&flagX != 0 {
 		x = 1
@@ -673,12 +726,7 @@ func opSUBXmem(c *CPU) {
 		c.reg.SR = (c.reg.SR &^ flagZ) | oldZ
 	}
 
-	dst.write(c, sz, result)
-	if sz == sizeLong {
-		c.cycles += 30
-	} else {
-		c.cycles += 18
-	}
+	c.writeXResult(rx, sz, result)
 }
 
 // --- CMP ---
@@ -704,17 +752,15 @@ func registerCMP() {
 
 func makeCMP(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
 		s := read(c, sz)
 		d := c.reg.D[dn] & sz.Mask()
 		result := d - s
 		c.setFlagsCmp(s, d, result, sz)
+		// A long compare takes 2 internal clocks after the final prefetch.
 		if sz == sizeLong {
-			c.cycles += 6 + eaBase + eaLong
-		} else {
-			c.cycles += 4 + eaBase
+			c.finishIdle(2)
 		}
 	}
 }
@@ -739,7 +785,6 @@ func registerCMPA() {
 
 func makeCMPA(an, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		sz := sizeWord
 		if (c.ir>>6)&7 == 7 {
@@ -752,10 +797,8 @@ func makeCMPA(an, mode, reg uint16) opFunc {
 		d := c.reg.A[an]
 		result := d - val
 		c.setFlagsCmp(val, d, result, sizeLong)
-		c.cycles += 6 + eaBase
-		if sz == sizeLong {
-			c.cycles += eaLong
-		}
+		// 2 internal clocks after the final prefetch.
+		c.finishIdle(2)
 	}
 }
 
@@ -782,41 +825,22 @@ func makeCMPI(mode, reg uint16) opFunc {
 	if mode == 0 {
 		return func(c *CPU) {
 			sz := sizeEncoding((c.ir >> 6) & 3)
-			var imm uint32
-			if sz == sizeLong {
-				imm = c.fetchPCLong()
-			} else {
-				imm = uint32(c.fetchPC()) & sz.Mask()
-			}
+			imm := c.fetchImm(sz)
 			d := c.reg.D[reg] & sz.Mask()
 			result := d - imm
 			c.setFlagsCmp(imm, d, result, sz)
 			if sz == sizeLong {
-				c.cycles += 14
-			} else {
-				c.cycles += 8
+				c.finishIdle(2)
 			}
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	read := makeEARead(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		var imm uint32
-		if sz == sizeLong {
-			imm = c.fetchPCLong()
-		} else {
-			imm = uint32(c.fetchPC()) & sz.Mask()
-		}
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		imm := c.fetchImm(sz)
+		d := read(c, sz)
 		result := d - imm
 		c.setFlagsCmp(imm, d, result, sz)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
 	}
 }
 
@@ -838,18 +862,24 @@ func opCMPM(c *CPU) {
 	ay := c.ir & 7
 	ax := (c.ir >> 9) & 7
 
-	src := c.resolveEA(3, uint8(ay), sz) // (Ay)+
-	s := src.read(c, sz)
-	dst := c.resolveEA(3, uint8(ax), sz) // (Ax)+
-	d := dst.read(c, sz)
+	// An address error stacks the prefetch address. A fault on the (Ay)+
+	// read leaves Ay advanced by the operand size (by 2 for a long); a
+	// fault on the (Ax)+ read leaves Ax unchanged.
+	c.faultPC = c.au
+	a := c.reg.A[ay]
+	var s uint32
+	if sz == sizeLong {
+		c.reg.A[ay] += 2
+		s = c.readBus(sz, a)
+		c.reg.A[ay] += 2
+	} else {
+		c.reg.A[ay] += incSize(ay, sz)
+		s = c.readBus(sz, a)
+	}
+	d := c.readBus(sz, c.reg.A[ax])
+	c.reg.A[ax] += incSize(ax, sz)
 	result := d - s
 	c.setFlagsCmp(s, d, result, sz)
-
-	if sz == sizeLong {
-		c.cycles += 20
-	} else {
-		c.cycles += 12
-	}
 }
 
 // --- MULU ---
@@ -882,16 +912,17 @@ func mulCycles(src uint16, signed bool) uint64 {
 	return 38 + 2*uint64(bits.OnesCount16(src))
 }
 
+// makeMULU: <ea read>, final prefetch, then the rest of mulCycles as one
+// idle run.
 func makeMULU(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		s := read(c, sizeWord)
 		d := c.reg.D[dn] & 0xFFFF
 		result := s * d
 		c.reg.D[dn] = result
 		c.setFlagsLogical(result, sizeLong)
-		c.cycles += mulCycles(uint16(s), false) + eaBase
+		c.finishIdle(mulCycles(uint16(s), false) - busCycleClocks)
 	}
 }
 
@@ -914,9 +945,9 @@ func registerMULS() {
 	}
 }
 
+// makeMULS: same bus sequence as makeMULU.
 func makeMULS(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		src := uint16(read(c, sizeWord))
 		s := int32(int16(src))
@@ -924,7 +955,7 @@ func makeMULS(dn, mode, reg uint16) opFunc {
 		result := uint32(s * d)
 		c.reg.D[dn] = result
 		c.setFlagsLogical(result, sizeLong)
-		c.cycles += mulCycles(src, true) + eaBase
+		c.finishIdle(mulCycles(src, true) - busCycleClocks)
 	}
 }
 
@@ -948,11 +979,11 @@ func registerDIVU() {
 }
 
 // divuCycles returns the DIVU execution time. The manual gives only the
-// maximum (Table 8-4); this matches every case of the SST corpus. An
-// overflow (dividend high word >= divisor) takes 10 clocks. Otherwise the
-// time is 136 clocks less a cost per step of a 16-step restoring division:
-// 4 when the remainder's top bit shifts out, 2 when the shifted remainder
-// is >= the divisor. The last step costs nothing either way.
+// maximum (Table 8-4). An overflow (dividend high word >= divisor) takes
+// 10 clocks. Otherwise the time is 136 clocks less a cost per step of a
+// 16-step restoring division: 4 when the remainder's top bit shifts out,
+// 2 when the shifted remainder is >= the divisor. The last step costs
+// nothing either way.
 func divuCycles(dividend, divisor uint32) uint64 {
 	if dividend>>16 >= divisor {
 		return 10
@@ -974,13 +1005,12 @@ func divuCycles(dividend, divisor uint32) uint64 {
 }
 
 // divsCycles returns the DIVS execution time. The manual gives only the
-// maximum (Table 8-4); this matches every case of the SST corpus. An
-// overflow found before dividing (|dividend| high word >= |divisor|) takes
-// 16 clocks, 18 with a negative dividend. Otherwise the time is 150
-// clocks, plus 2 for a negative divisor only, 6 for a negative dividend
-// only, 4 for both, less 2 for each 1 in bits 15-1 of
-// |dividend| / |divisor|. The corpus has no quotient of -32768, the only
-// case with bit 15 set and no overflow, so that case is not verified.
+// maximum (Table 8-4). An overflow found before dividing (|dividend| high
+// word >= |divisor|) takes 16 clocks, 18 with a negative dividend.
+// Otherwise the time is 150 clocks, plus 2 for a negative divisor only, 6
+// for a negative dividend only, 4 for both, less 2 for each 1 in bits 15-1
+// of |dividend| / |divisor|. A quotient of -32768, the only case with bit
+// 15 set and no overflow, is not verified.
 func divsCycles(dividend, divisor int32) uint64 {
 	ad, av := uint32(dividend), uint32(divisor)
 	if dividend < 0 {
@@ -1007,14 +1037,19 @@ func divsCycles(dividend, divisor int32) uint64 {
 	return cycles - 2*uint64(bits.OnesCount32((ad/av)&0xFFFE))
 }
 
+// divZeroIdle is the internal time of a divide by zero before the
+// exception sequence: Table 8-14 gives 38 clocks plus EA, 34 of them taken
+// by exception. The placement is not verified.
+const divZeroIdle = 4
+
+// makeDIVU: <ea read>, the rest of divuCycles as one idle run, then the
+// final prefetch.
 func makeDIVU(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		divisor := read(c, sizeWord)
 		if divisor == 0 {
-			// Table 8-14: 38 clocks plus EA, 34 of them charged by exception.
-			c.cycles += 4 + eaBase
+			c.idle(divZeroIdle)
 			c.exception(vecDivideByZero)
 			return
 		}
@@ -1028,7 +1063,7 @@ func makeDIVU(dn, mode, reg uint16) opFunc {
 			c.reg.D[dn] = (remainder&0xFFFF)<<16 | (quotient & 0xFFFF)
 			c.setFlagsLogical(quotient, sizeWord)
 		}
-		c.cycles += divuCycles(dividend, divisor) + eaBase
+		c.idle(divuCycles(dividend, divisor) - busCycleClocks)
 	}
 }
 
@@ -1051,14 +1086,13 @@ func registerDIVS() {
 	}
 }
 
+// makeDIVS: same bus sequence as makeDIVU.
 func makeDIVS(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		divisor := int32(int16(read(c, sizeWord)))
 		if divisor == 0 {
-			// Table 8-14: 38 clocks plus EA, 34 of them charged by exception.
-			c.cycles += 4 + eaBase
+			c.idle(divZeroIdle)
 			c.exception(vecDivideByZero)
 			return
 		}
@@ -1072,7 +1106,7 @@ func makeDIVS(dn, mode, reg uint16) opFunc {
 			c.reg.D[dn] = uint32(remainder&0xFFFF)<<16 | uint32(quotient)&0xFFFF
 			c.setFlagsLogical(uint32(quotient), sizeWord)
 		}
-		c.cycles += divsCycles(dividend, divisor) + eaBase
+		c.idle(divsCycles(dividend, divisor) - busCycleClocks)
 	}
 }
 
@@ -1105,26 +1139,17 @@ func makeNEG(mode, reg uint16) opFunc {
 			mask := sz.Mask()
 			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
 			if sz == sizeLong {
-				c.cycles += 6
-			} else {
-				c.cycles += 4
+				c.finishIdle(2)
 			}
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		a, d := rmw(c, sz)
 		result := uint32(0) - d
 		c.setFlagsSub(d, 0, result, sz)
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -1165,18 +1190,14 @@ func makeNEGX(mode, reg uint16) opFunc {
 			mask := sz.Mask()
 			c.reg.D[reg] = (c.reg.D[reg] & ^mask) | (result & mask)
 			if sz == sizeLong {
-				c.cycles += 6
-			} else {
-				c.cycles += 4
+				c.finishIdle(2)
 			}
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		a := addr(c, sz)
-		d := c.readBus(sz, a)
+		a, d := rmw(c, sz)
 		x := uint32(0)
 		if c.reg.SR&flagX != 0 {
 			x = 1
@@ -1187,12 +1208,7 @@ func makeNEGX(mode, reg uint16) opFunc {
 		if result&sz.Mask() == 0 {
 			c.reg.SR = (c.reg.SR &^ flagZ) | oldZ
 		}
-		c.writeBus(sz, a, result)
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBackRMW(sz, a, result)
 	}
 }
 
@@ -1224,25 +1240,21 @@ func makeCLR(mode, reg uint16) opFunc {
 			c.reg.SR &^= flagN | flagV | flagC
 			c.reg.SR |= flagZ
 			if sz == sizeLong {
-				c.cycles += 6
-			} else {
-				c.cycles += 4
+				c.prefetchNext()
+				c.idle(2)
 			}
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, eaLong := eaFetchConst(mode, reg)
+	// The operand is read, then the final prefetch, then the write; a
+	// long is written low word first.
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		sz := sizeEncoding((c.ir >> 6) & 3)
-		a := addr(c, sz)
-		c.writeBus(sz, a, 0)
+		a, _ := rmw(c, sz)
+		c.prefetchNext()
 		c.reg.SR &^= flagN | flagV | flagC
 		c.reg.SR |= flagZ
-		if sz == sizeLong {
-			c.cycles += 12 + eaBase + eaLong
-		} else {
-			c.cycles += 8 + eaBase
-		}
+		c.writeBusLowFirst(sz, a, 0)
 	}
 }
 
@@ -1262,7 +1274,6 @@ func opEXTW(c *CPU) {
 	val := uint32(int16(int8(c.reg.D[dn])))
 	c.reg.D[dn] = (c.reg.D[dn] & 0xFFFF0000) | (val & 0xFFFF)
 	c.setFlagsLogical(val, sizeWord)
-	c.cycles += 4
 }
 
 func opEXTL(c *CPU) {
@@ -1270,7 +1281,6 @@ func opEXTL(c *CPU) {
 	val := uint32(int32(int16(c.reg.D[dn])))
 	c.reg.D[dn] = val
 	c.setFlagsLogical(val, sizeLong)
-	c.cycles += 4
 }
 
 // --- CHK ---
@@ -1295,10 +1305,10 @@ func registerCHK() {
 }
 
 // chkTrapCycles returns the clocks a CHK trap takes beyond the 34 that
-// exception charges, without the EA time. Table 8-14 gives 40 in total;
-// the SST corpus has 40 only for a negative value that is not above the
-// bound and where bound - value fits in a signed word, and 38 for every
-// other trap.
+// exception charges, without the EA time. A trap takes 40 in total only
+// for a negative value that is not above the bound and where bound - value
+// fits in a signed word, and 38 for every other trap (Table 8-14 gives 40
+// for all).
 func chkTrapCycles(val, bound int16) uint64 {
 	if val < 0 && val <= bound && int32(bound)-int32(val) <= 0x7FFF {
 		return 6
@@ -1306,29 +1316,30 @@ func chkTrapCycles(val, bound int16) uint64 {
 	return 4
 }
 
+// makeCHK: <ea read>, then without a trap 6 internal clocks and the final
+// prefetch; with a trap chkTrapCycles internal clocks and the exception
+// sequence, with no final prefetch.
 func makeCHK(dn, mode, reg uint16) opFunc {
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		bound := int16(read(c, sizeWord))
 		val := int16(c.reg.D[dn] & 0xFFFF)
 		if val < 0 {
 			c.reg.SR &^= flagN | flagZ | flagV | flagC
 			c.reg.SR |= flagN
-			c.cycles += chkTrapCycles(val, bound) + eaBase
+			c.idle(chkTrapCycles(val, bound))
 			c.exception(vecCHK)
 			return
 		}
 		if val > bound {
 			c.reg.SR &^= flagN | flagZ | flagV | flagC
-			c.cycles += chkTrapCycles(val, bound) + eaBase
+			c.idle(chkTrapCycles(val, bound))
 			c.exception(vecCHK)
 			return
 		}
-		// No trap: N, Z, V and C are clear and X is kept in every SST
-		// corpus case (the manual leaves Z, V and C undefined). The corpus
-		// has no case with a value of 0.
+		// No trap: N, Z, V and C are clear and X is kept (the manual
+		// leaves Z, V and C undefined). A value of 0 is not verified.
 		c.reg.SR &^= flagN | flagZ | flagV | flagC
-		c.cycles += 10 + eaBase
+		c.idle(6)
 	}
 }

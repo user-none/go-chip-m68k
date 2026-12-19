@@ -1,7 +1,5 @@
 package m68k
 
-import "math/bits"
-
 func init() {
 	registerMOVE()
 	registerMOVEA()
@@ -45,35 +43,144 @@ func registerMOVE() {
 	}
 }
 
+// moveLongFlags says which flags a long MOVE has set when its write is
+// made, as an address error on the write shows.
+type moveLongFlags int
+
+const (
+	// moveFlagsOld: none yet (register or immediate source).
+	moveFlagsOld moveLongFlags = iota
+	// moveFlagsLow: N and Z of the low word, V and C clear (memory source
+	// to (An), (An)+ or (xxx).L).
+	moveFlagsLow
+	// moveFlagsFull: the final flags (memory source to (d16,An),
+	// (d8,An,Xn) or (xxx).W; register or immediate source to (xxx).W or
+	// (xxx).L).
+	moveFlagsFull
+	// moveFlagsNZ: N and Z of the value, V and C unchanged (register or
+	// immediate source to (d16,An) or (d8,An,Xn)).
+	moveFlagsNZ
+)
+
+// moveLongFlagsFor returns the long MOVE flag state at the write for the
+// source and destination modes.
+func moveLongFlagsFor(srcMode, srcReg, dstMode, dstReg uint16) moveLongFlags {
+	memSrc := srcMode >= 2 && !(srcMode == 7 && srcReg == 4)
+	switch {
+	case memSrc && (dstMode == 5 || dstMode == 6 || dstMode == 7 && dstReg == 0):
+		return moveFlagsFull
+	case memSrc:
+		return moveFlagsLow
+	case dstMode == 5 || dstMode == 6:
+		return moveFlagsNZ
+	case dstMode == 7:
+		return moveFlagsFull
+	}
+	return moveFlagsOld
+}
+
+// moveWrite writes a MOVE result to memory and sets the flags. For byte
+// and word the flags are set before the write; for a long, lf gives what
+// is set before it.
+func (c *CPU) moveWrite(sz size, addr, val uint32, lf moveLongFlags) {
+	if sz != sizeLong || lf == moveFlagsFull {
+		c.setFlagsLogical(val, sz)
+		c.writeBus(sz, addr, val)
+		return
+	}
+	switch lf {
+	case moveFlagsLow:
+		c.setFlagsLogical(val&0xFFFF, sizeWord)
+	case moveFlagsNZ:
+		vc := c.reg.SR & (flagV | flagC)
+		c.setFlagsLogical(val, sz)
+		c.reg.SR |= vc
+	}
+	c.writeBus(sz, addr, val)
+	c.setFlagsLogical(val, sz)
+}
+
+// makeMOVE builds MOVE. The source operand is read first; an address
+// error in the destination phase stacks the prefetch address as it was at
+// the end of the source phase.
 func makeMOVE(srcMode, srcReg, dstMode, dstReg uint16) opFunc {
 	read := makeEARead(srcMode, srcReg)
-	srcBase, srcLong := eaFetchConst(srcMode, srcReg)
-	dstBase, dstLong := eaWriteConst(dstMode, dstReg)
+	lf := moveLongFlagsFor(srcMode, srcReg, dstMode, dstReg)
 
-	if dstMode == 0 {
+	switch {
+	case dstMode == 0:
 		return func(c *CPU) {
 			sz := moveSizeMap[(c.ir>>12)&3]
 			val := read(c, sz)
 			mask := sz.Mask()
 			c.reg.D[dstReg] = (c.reg.D[dstReg] & ^mask) | (val & mask)
 			c.setFlagsLogical(val, sz)
-			c.cycles += 4 + srcBase + dstBase
-			if sz == sizeLong {
-				c.cycles += srcLong + dstLong
+		}
+	case dstMode == 3:
+		// (An)+: the increment is made after the write, so a faulting
+		// write leaves An unchanged.
+		return func(c *CPU) {
+			sz := moveSizeMap[(c.ir>>12)&3]
+			val := read(c, sz)
+			c.faultPC = c.au
+			c.moveWrite(sz, c.reg.A[dstReg], val, lf)
+			c.reg.A[dstReg] += incSize(dstReg, sz)
+		}
+	case dstMode == 4:
+		// -(An): the final prefetch read comes before the write, and a
+		// long is written low word first. For a long the next instruction
+		// word reaches IR only after the writes.
+		return func(c *CPU) {
+			sz := moveSizeMap[(c.ir>>12)&3]
+			val := read(c, sz)
+			c.faultPC = c.au
+			if sz != sizeLong {
+				c.prefetchNext()
+				c.reg.A[dstReg] -= incSize(dstReg, sz)
+				c.setFlagsLogical(val, sz)
+				c.writeBus(sz, c.reg.A[dstReg], val)
+				return
 			}
+			next := c.read16(c.au, c.fcProgram(), true)
+			c.au += 2
+			c.setFlagsLogical(val, sz)
+			c.writeBusLowFirst(sz, c.reg.A[dstReg]-4, val)
+			c.reg.A[dstReg] -= 4
+			c.irq, c.irc = c.irc, next
+			c.npDone = true
+		}
+	case dstMode == 7 && dstReg == 1 && (srcMode < 2 || srcMode == 7 && srcReg == 4):
+		// (xxx).l from a register or immediate: both address words are
+		// taken before the write, and an address error stacks the prefetch
+		// address after the first.
+		return func(c *CPU) {
+			sz := moveSizeMap[(c.ir>>12)&3]
+			val := read(c, sz)
+			hi := c.fetchPC()
+			c.faultPC = c.au
+			lo := c.fetchPC()
+			c.moveWrite(sz, uint32(hi)<<16|uint32(lo), val, lf)
+		}
+	case dstMode == 7 && dstReg == 1:
+		// (xxx).l from memory: the write comes between taking the second
+		// address word and refilling the queue.
+		return func(c *CPU) {
+			sz := moveSizeMap[(c.ir>>12)&3]
+			val := read(c, sz)
+			c.faultPC = c.au
+			hi := c.fetchPC()
+			addr := uint32(hi)<<16 | uint32(c.irc)
+			c.moveWrite(sz, addr, val, lf)
+			c.refill()
 		}
 	}
 	dstAddr := makeEAMemAddr(dstMode, dstReg)
 	return func(c *CPU) {
 		sz := moveSizeMap[(c.ir>>12)&3]
 		val := read(c, sz)
+		c.faultPC = c.au
 		a := dstAddr(c, sz)
-		c.writeBus(sz, a, val)
-		c.setFlagsLogical(val, sz)
-		c.cycles += 4 + srcBase + dstBase
-		if sz == sizeLong {
-			c.cycles += srcLong + dstLong
-		}
+		c.moveWrite(sz, a, val, lf)
 	}
 }
 
@@ -101,7 +208,6 @@ func registerMOVEA() {
 
 func makeMOVEA(an, srcMode, srcReg uint16) opFunc {
 	read := makeEARead(srcMode, srcReg)
-	eaBase, eaLong := eaFetchConst(srcMode, srcReg)
 	return func(c *CPU) {
 		sz := moveSizeMap[(c.ir>>12)&3]
 		val := read(c, sz)
@@ -110,10 +216,6 @@ func makeMOVEA(an, srcMode, srcReg uint16) opFunc {
 		}
 		c.reg.A[an] = val
 		// MOVEA does not affect condition codes
-		c.cycles += 4 + eaBase
-		if sz == sizeLong {
-			c.cycles += eaLong
-		}
 	}
 }
 
@@ -133,7 +235,6 @@ func opMOVEQ(c *CPU) {
 	data := int8(c.ir & 0xFF) // sign-extend to 8 bits
 	c.reg.D[dn] = uint32(int32(data))
 	c.setFlagsLogical(c.reg.D[dn], sizeLong)
-	c.cycles += 4
 }
 
 // registerLEA registers LEA <ea>,An.
@@ -156,27 +257,19 @@ func registerLEA() {
 	}
 }
 
+// makeLEA builds LEA. The index modes take 2 internal clocks before and
+// after the extension word.
 func makeLEA(an, srcMode, srcReg uint16) opFunc {
 	addr := makeEAMemAddr(srcMode, srcReg)
-	var cycles uint64
-	switch srcMode {
-	case 2:
-		cycles = 4
-	case 5:
-		cycles = 8
-	case 6:
-		cycles = 12
-	case 7:
-		switch srcReg {
-		case 0, 2:
-			cycles = 8
-		case 1, 3:
-			cycles = 12
+	if srcMode == 6 || srcMode == 7 && srcReg == 3 {
+		return func(c *CPU) {
+			a := addr(c, sizeLong)
+			c.idle(2)
+			c.reg.A[an] = a
 		}
 	}
 	return func(c *CPU) {
 		c.reg.A[an] = addr(c, sizeLong)
-		c.cycles += cycles
 	}
 }
 
@@ -197,27 +290,24 @@ func registerPEA() {
 	}
 }
 
+// makePEA builds PEA. The address is pushed high word first. The final
+// prefetch comes before the writes, except for the absolute modes where it
+// follows them; the index modes take 2 internal clocks before and after the
+// extension word.
 func makePEA(srcMode, srcReg uint16) opFunc {
 	addr := makeEAMemAddr(srcMode, srcReg)
-	var cycles uint64
-	switch srcMode {
-	case 2:
-		cycles = 12
-	case 5:
-		cycles = 16
-	case 6:
-		cycles = 20
-	case 7:
-		switch srcReg {
-		case 0, 2:
-			cycles = 16
-		case 1, 3:
-			cycles = 20
-		}
-	}
+	index := srcMode == 6 || srcMode == 7 && srcReg == 3
+	abs := srcMode == 7 && srcReg < 2
 	return func(c *CPU) {
-		c.pushLong(addr(c, sizeLong))
-		c.cycles += cycles
+		a := addr(c, sizeLong)
+		if index {
+			c.idle(2)
+		}
+		if !abs {
+			c.prefetchNext()
+		}
+		c.reg.A[7] -= 4
+		c.writeBus(sizeLong, c.reg.A[7], a)
 	}
 }
 
@@ -248,147 +338,93 @@ func registerMOVEM() {
 						}
 					}
 					opcode := 0x4880 | dir<<10 | szBit<<6 | mode<<3 | reg
-					opcodeTable[opcode] = opMOVEM
+					opcodeTable[opcode] = makeMOVEM(dir, mode, reg)
 				}
 			}
 		}
 	}
 }
 
-func opMOVEM(c *CPU) {
-	dir := (c.ir >> 10) & 1  // 0 = reg-to-mem, 1 = mem-to-reg
-	szBit := (c.ir >> 6) & 1 // 0 = word, 1 = long
-	mode := uint8((c.ir >> 3) & 7)
-	reg := uint8(c.ir & 7)
-
-	sz := sizeWord
-	if szBit != 0 {
-		sz = sizeLong
+// movemReg returns a pointer to register i of a MOVEM list (0-7 D0-D7,
+// 8-15 A0-A7).
+func (c *CPU) movemReg(i int) *uint32 {
+	if i < 8 {
+		return &c.reg.D[i]
 	}
+	return &c.reg.A[i-8]
+}
 
-	mask := c.fetchPC() // register list mask
+// makeMOVEM: the mask word, the EA extension words (the index modes take
+// 2 internal clocks before theirs), the transfers, then the final
+// prefetch. Register to memory: `p <ea> w... p`; -(An) writes from A7
+// down to D0 at descending addresses, a long low word first, stores the
+// initial value of An and updates An after the writes. Memory to register:
+// `p <ea> r... r p` with one extra word read past the last register; a
+// word is sign extended; (An)+ sets An to the address after the last
+// register; the PC relative modes read program space. An address error
+// (the first access: every address has the same parity) stacks the
+// prefetch address after the EA and leaves every register unchanged.
+func makeMOVEM(dir, mode, reg uint16) opFunc {
+	var ea eaAddrFunc
+	if mode != 3 && mode != 4 {
+		ea = makeEAMemAddr(mode, reg)
+	}
+	pcRel := mode == 7 && reg >= 2
+	return func(c *CPU) {
+		sz := sizeWord
+		if (c.ir>>6)&1 != 0 {
+			sz = sizeLong
+		}
+		mask := c.fetchPC()
 
-	if dir == 0 {
-		// Register to memory
 		if mode == 4 {
-			// -(An): mask is reversed -- bit 0=A7, bit 15=D0
+			c.faultPC = c.au
 			addr := c.reg.A[reg]
 			for i := 0; i < 16; i++ {
 				if mask&(1<<uint(i)) != 0 {
 					addr -= uint32(sz)
-					ri := 15 - i // reversed: bit 0->reg 15(A7), bit 15->reg 0(D0)
-					if ri < 8 {
-						c.writeBus(sz, addr, c.reg.D[ri])
-					} else {
-						c.writeBus(sz, addr, c.reg.A[ri-8])
-					}
+					c.writeBusLowFirst(sz, addr, *c.movemReg(15 - i))
 				}
 			}
 			c.reg.A[reg] = addr
-		} else {
-			// Other modes: normal order (D0 first, A7 last)
-			src := c.resolveEA(mode, reg, sz)
-			addr := src.address()
+			return
+		}
+
+		addr := c.reg.A[reg]
+		if ea != nil {
+			addr = ea(c, sz)
+		}
+		c.faultPC = c.au
+
+		if dir == 0 {
 			for i := 0; i < 16; i++ {
 				if mask&(1<<uint(i)) != 0 {
-					if i < 8 {
-						c.writeBus(sz, addr, c.reg.D[i])
-					} else {
-						c.writeBus(sz, addr, c.reg.A[i-8])
-					}
+					c.writeBus(sz, addr, *c.movemReg(i))
 					addr += uint32(sz)
 				}
 			}
+			return
 		}
-	} else {
-		// Memory to registers
+
+		fc := c.fcData()
+		if pcRel {
+			fc = c.fcProgram()
+		}
+		for i := 0; i < 16; i++ {
+			if mask&(1<<uint(i)) != 0 {
+				val := c.readSpace(sz, addr, fc)
+				if sz == sizeWord {
+					val = uint32(int32(int16(val)))
+				}
+				*c.movemReg(i) = val
+				addr += uint32(sz)
+			}
+		}
+		c.read16(addr, fc, false)
 		if mode == 3 {
-			// (An)+: load then update An
-			addr := c.reg.A[reg]
-			for i := 0; i < 16; i++ {
-				if mask&(1<<uint(i)) != 0 {
-					val := c.readBus(sz, addr)
-					if sz == sizeWord {
-						val = uint32(int32(int16(val)))
-					}
-					if i < 8 {
-						c.reg.D[i] = val
-					} else {
-						c.reg.A[i-8] = val
-					}
-					addr += uint32(sz)
-				}
-			}
 			c.reg.A[reg] = addr
-		} else {
-			src := c.resolveEA(mode, reg, sz)
-			addr := src.address()
-			for i := 0; i < 16; i++ {
-				if mask&(1<<uint(i)) != 0 {
-					val := c.readBus(sz, addr)
-					if sz == sizeWord {
-						val = uint32(int32(int16(val)))
-					}
-					if i < 8 {
-						c.reg.D[i] = val
-					} else {
-						c.reg.A[i-8] = val
-					}
-					addr += uint32(sz)
-				}
-			}
 		}
 	}
-
-	n := uint64(bits.OnesCount16(mask))
-
-	perReg := uint64(4)
-	if sz == sizeLong {
-		perReg = 8
-	}
-
-	var base uint64
-	if dir == 0 {
-		// Register to memory (PRM Table 8-7)
-		switch mode {
-		case 2, 4: // (An), -(An)
-			base = 8
-		case 5: // d16(An)
-			base = 12
-		case 6: // d8(An,Xn)
-			base = 14
-		case 7:
-			switch reg {
-			case 0: // abs.W
-				base = 12
-			case 1: // abs.L
-				base = 16
-			}
-		}
-	} else {
-		// Memory to register (PRM Table 8-7)
-		switch mode {
-		case 2, 3: // (An), (An)+
-			base = 12
-		case 5: // d16(An)
-			base = 16
-		case 6: // d8(An,Xn)
-			base = 18
-		case 7:
-			switch reg {
-			case 0: // abs.W
-				base = 16
-			case 1: // abs.L
-				base = 20
-			case 2: // d16(PC)
-				base = 16
-			case 3: // d8(PC,Xn)
-				base = 18
-			}
-		}
-	}
-
-	c.cycles += base + n*perReg
 }
 
 // registerEXG registers EXG Dx,Dy / EXG Ax,Ay / EXG Dx,Ay.
@@ -420,7 +456,9 @@ func opEXG(c *CPU) {
 		c.reg.D[rx], c.reg.A[ry] = c.reg.A[ry], c.reg.D[rx]
 	}
 
-	c.cycles += 6
+	// The final prefetch, then 2 internal clocks.
+	c.prefetchNext()
+	c.idle(2)
 }
 
 // registerSWAP registers SWAP Dn.
@@ -436,7 +474,6 @@ func opSWAP(c *CPU) {
 	val := c.reg.D[dn]
 	c.reg.D[dn] = (val>>16)&0xFFFF | (val&0xFFFF)<<16
 	c.setFlagsLogical(c.reg.D[dn], sizeLong)
-	c.cycles += 4
 }
 
 // registerMOVEP registers MOVEP.W and MOVEP.L opcodes.
@@ -455,6 +492,8 @@ func registerMOVEP() {
 	}
 }
 
+// opMOVEP: the displacement word, the byte accesses at even offsets, high
+// byte first, then the final prefetch (`p r r p`, long `p r r r r p`).
 func opMOVEP(c *CPU) {
 	dn := (c.ir >> 9) & 7
 	an := c.ir & 7
@@ -468,26 +507,22 @@ func opMOVEP(c *CPU) {
 		b1 := c.readBus(sizeByte, addr+2)
 		val := (b0 << 8) | b1
 		c.reg.D[dn] = (c.reg.D[dn] & 0xFFFF0000) | (val & 0xFFFF)
-		c.cycles += 16
 	case 5: // MOVEP.L mem->reg
 		b0 := c.readBus(sizeByte, addr)
 		b1 := c.readBus(sizeByte, addr+2)
 		b2 := c.readBus(sizeByte, addr+4)
 		b3 := c.readBus(sizeByte, addr+6)
 		c.reg.D[dn] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-		c.cycles += 24
 	case 6: // MOVEP.W reg->mem
 		val := c.reg.D[dn]
 		c.writeBus(sizeByte, addr, (val>>8)&0xFF)
 		c.writeBus(sizeByte, addr+2, val&0xFF)
-		c.cycles += 16
 	case 7: // MOVEP.L reg->mem
 		val := c.reg.D[dn]
 		c.writeBus(sizeByte, addr, (val>>24)&0xFF)
 		c.writeBus(sizeByte, addr+2, (val>>16)&0xFF)
 		c.writeBus(sizeByte, addr+4, (val>>8)&0xFF)
 		c.writeBus(sizeByte, addr+6, val&0xFF)
-		c.cycles += 24
 	}
 	// MOVEP does not affect condition codes
 }

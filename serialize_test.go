@@ -3,8 +3,8 @@ package m68k
 import "testing"
 
 func TestSerializeSize(t *testing.T) {
-	if got := SerializeSize; got != 104 {
-		t.Fatalf("SerializeSize = %d, want 104", got)
+	if got := SerializeSize; got != 112 {
+		t.Fatalf("SerializeSize = %d, want 112", got)
 	}
 }
 

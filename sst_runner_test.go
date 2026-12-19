@@ -3,6 +3,7 @@ package m68k
 import (
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,14 +68,110 @@ type sstJSONTest struct {
 	Length       int          `json:"length"`
 }
 
-// runSSTTest is like runTest but skips (instead of failing) when the CPU halts.
-// The emulator halts on address errors rather than pushing a full exception frame
-// (documented design choice), so SST tests that trigger odd-address access are
-// expected to halt and should be skipped rather than counted as failures.
-func runSSTTest(t *testing.T, init, want cpuState) {
-	t.Helper()
+// sstAccess is one bus cycle: its start clock, kind (r or w), function
+// code, address, size (b or w) and data.
+type sstAccess struct {
+	at   uint64
+	kind byte
+	fc   uint8
+	addr uint32
+	size byte
+	data uint16
+}
 
-	bus := &testBus{}
+func (a sstAccess) String() string {
+	return fmt.Sprintf("@%d %c fc%d %06X .%c %04X", a.at, a.kind, a.fc, a.addr, a.size, a.data)
+}
+
+// recordBus is a testBus that records every bus cycle with the CPU clock
+// and function code at the time of the access.
+type recordBus struct {
+	testBus
+	cpu *CPU
+	log []sstAccess
+}
+
+func (b *recordBus) add(kind byte, addr uint32, size byte, data uint16) {
+	b.log = append(b.log, sstAccess{b.cpu.Cycles(), kind, b.cpu.fc, addr, size, data})
+}
+
+func (b *recordBus) Read8(addr uint32) uint8 {
+	v := b.testBus.Read8(addr)
+	b.add('r', addr, 'b', uint16(v))
+	return v
+}
+
+func (b *recordBus) Read16(addr uint32) uint16 {
+	v := b.testBus.Read16(addr)
+	b.add('r', addr, 'w', v)
+	return v
+}
+
+func (b *recordBus) Read32(addr uint32) uint32 {
+	b.add('R', addr, 'l', 0)
+	return b.testBus.Read32(addr)
+}
+
+func (b *recordBus) Write8(addr uint32, val uint8) {
+	b.add('w', addr, 'b', uint16(val))
+	b.testBus.Write8(addr, val)
+}
+
+func (b *recordBus) Write16(addr uint32, val uint16) {
+	b.add('w', addr, 'w', val)
+	b.testBus.Write16(addr, val)
+}
+
+func (b *recordBus) Write32(addr uint32, val uint32) {
+	b.add('W', addr, 'l', 0)
+	b.testBus.Write32(addr, val)
+}
+
+// sstExpected turns the corpus transaction list into the bus cycles the
+// CPU passes to the bus, with their start clocks. Idle runs and cycles
+// that raise an address error (not passed to the bus) advance the clock.
+func sstExpected(t *testing.T, txs []any) []sstAccess {
+	var out []sstAccess
+	var at uint64
+	for _, raw := range txs {
+		tx := raw.([]any)
+		kind := tx[0].(string)
+		length := uint64(tx[1].(float64))
+		if kind == "n" || kind == "re" || kind == "we" {
+			at += length
+			continue
+		}
+		if kind != "r" && kind != "w" {
+			t.Fatalf("unsupported transaction %v", tx)
+		}
+		addr := uint32(tx[3].(float64))
+		data := uint16(tx[5].(float64))
+		size := byte('w')
+		if tx[4].(string) == ".b" {
+			size = 'b'
+			uds := tx[6].(float64) != 0
+			if uds {
+				data >>= 8
+			} else {
+				addr |= 1
+				data &= 0xFF
+			}
+		}
+		out = append(out, sstAccess{at, kind[0], uint8(tx[2].(float64)), addr & 0xFFFFFF, size, data})
+		at += length
+	}
+	return out
+}
+
+// runSSTTest loads the initial state and prefetch queue, executes one Step
+// and compares the final state, the prefetch queue and every bus cycle
+// (start clock, kind, function code, address, size, data).
+func runSSTTest(t *testing.T, jt *sstJSONTest) {
+	t.Helper()
+	init := jt.Initial.toM68kState()
+	want := jt.Final.toM68kState()
+
+	bus := &recordBus{}
 	for _, entry := range init.RAM {
 		bus.mem[entry[0]&0xFFFFFF] = byte(entry[1])
 	}
@@ -82,12 +179,29 @@ func runSSTTest(t *testing.T, init, want cpuState) {
 	var a8 [8]uint32
 	copy(a8[:7], init.A[:])
 	cpu := &CPU{bus: bus}
+	bus.cpu = cpu
 	cpu.SetState(Registers{D: init.D, A: a8, PC: init.PC - prefetchOffset, SR: init.SR, USP: init.USP, SSP: init.SSP})
+	cpu.irq, cpu.irc = jt.Initial.Prefetch[0], jt.Initial.Prefetch[1]
+	bus.log = nil
 
 	gotCycles := cpu.Step()
 
-	if cpu.Halted() {
-		t.Skip("address error halt (not modeled)")
+	exp := sstExpected(t, jt.Transactions)
+	for i := 0; i < len(exp) || i < len(bus.log); i++ {
+		var got, w sstAccess
+		if i < len(bus.log) {
+			got = bus.log[i]
+		}
+		if i < len(exp) {
+			w = exp[i]
+		}
+		if got != w {
+			t.Errorf("bus cycle %d = %v, want %v", i, got, w)
+			break
+		}
+	}
+	if cpu.irq != jt.Final.Prefetch[0] || cpu.irc != jt.Final.Prefetch[1] {
+		t.Errorf("prefetch = %04X %04X, want %04X %04X", cpu.irq, cpu.irc, jt.Final.Prefetch[0], jt.Final.Prefetch[1])
 	}
 
 	reg := cpu.Registers()
@@ -120,9 +234,8 @@ func runSSTTest(t *testing.T, init, want cpuState) {
 		}
 	}
 
-	wantPC := want.PC - prefetchOffset
-	if reg.PC != wantPC {
-		t.Errorf("PC = 0x%08X, want 0x%08X", reg.PC, wantPC)
+	if cpu.au != want.PC {
+		t.Errorf("prefetch address = 0x%08X, want 0x%08X", cpu.au, want.PC)
 	}
 
 	if reg.SR != want.SR {
@@ -138,8 +251,8 @@ func runSSTTest(t *testing.T, init, want cpuState) {
 		}
 	}
 
-	if want.Cycles > 0 && gotCycles != want.Cycles {
-		t.Errorf("cycles = %d, want %d", gotCycles, want.Cycles)
+	if gotCycles != jt.Length {
+		t.Errorf("cycles = %d, want %d", gotCycles, jt.Length)
 	}
 }
 
@@ -178,15 +291,8 @@ func TestSSTRunner(t *testing.T) {
 
 			for i := range tests {
 				jt := &tests[i]
-				init := jt.Initial.toM68kState()
-				want := jt.Final.toM68kState()
-				want.Cycles = jt.Length
-				if fname == "STOP.json" {
-					want = stopWant(init, want)
-				}
-
 				t.Run(jt.Name, func(t *testing.T) {
-					runSSTTest(t, init, want)
+					runSSTTest(t, jt)
 				})
 			}
 		})

@@ -4,8 +4,8 @@ import "testing"
 
 // TestBitRegisterCycles checks the static #imm,Dn forms, which take 2
 // clocks less for a bit number below 16 (BTST does not), and BTST Dn,#imm.
-// The values are those of the SST corpus; M68000 User's Manual Table 8-8
-// gives the maximums and 8 for BTST Dn,#imm.
+// M68000 User's Manual Table 8-8 gives the maximums and 8 for BTST
+// Dn,#imm.
 func TestBitRegisterCycles(t *testing.T) {
 	tests := []struct {
 		name string

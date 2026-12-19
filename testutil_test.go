@@ -56,15 +56,14 @@ type cpuState struct {
 	USP    uint32
 	SSP    uint32
 	RAM    [][2]uint32
-	Halted bool
 	Cycles int // Expected cycle count (0 = don't check)
 }
 
-// prefetchOffset is the 68000 prefetch pipeline offset.
-// The SingleStepTests JSON data models the 68000's 2-word prefetch queue,
-// where the PC register is 4 bytes ahead of the instruction being executed.
-// Our emulator does not model the prefetch pipeline, so we adjust PC by -4
-// when loading initial state and comparing final state.
+// prefetchOffset is the 68000 prefetch pipeline offset. The test state's
+// PC is the next prefetch address, 4 bytes past the instruction at the
+// head of the 2-word prefetch queue. Registers().PC is the instruction
+// address, so the tests adjust the PC by -4 when loading and comparing
+// state.
 const prefetchOffset uint32 = 4
 
 // stopWant adjusts the expected state of a STOP test. STOP does not
@@ -99,12 +98,6 @@ func runTest(t *testing.T, init, want cpuState) {
 
 	gotCycles := cpu.Step()
 
-	if want.Halted {
-		if !cpu.Halted() {
-			t.Errorf("expected CPU to be halted, but it is not")
-		}
-		return // Register/memory state is undefined after halt
-	}
 	if cpu.Halted() {
 		t.Errorf("CPU unexpectedly halted")
 		return

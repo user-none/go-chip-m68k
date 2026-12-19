@@ -13,6 +13,24 @@ func init() {
 // tt = 00:BTST, 01:BCHG, 10:BCLR, 11:BSET
 // For Dn destination: operates on long (bit mod 32)
 // For memory: operates on byte (bit mod 8)
+//
+// Bus sequences, after the static form's bit number word:
+// BTST Dn: p 2K. BTST memory: <ea read> p; with an immediate operand
+// p p 2K. BCHG, BSET Dn: p 2K for a bit number below 16, p 4K otherwise;
+// BCLR Dn: p 4K and p 6K. BCHG, BCLR, BSET memory: <ea read> p w.
+
+// bitRegIdle returns the internal clocks after the final prefetch of
+// BCHG, BCLR or BSET on a data register.
+func bitRegIdle(bitNum uint32, clr bool) uint64 {
+	n := uint64(2)
+	if clr {
+		n = 4
+	}
+	if bitNum >= 16 {
+		n += 2
+	}
+	return n
+}
 
 // --- BTST ---
 
@@ -56,17 +74,12 @@ func makeBTSTdyn(dn, mode, reg uint16) opFunc {
 			} else {
 				c.reg.SR &^= flagZ
 			}
-			c.cycles += 6
+			c.finishIdle(2)
 		}
 	}
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
-	// BTST Dn,#imm takes 10 clocks in the SST corpus; Table 8-8 gives
-	// 4 + EA (8).
-	base := uint64(4)
-	if mode == 7 && reg == 4 {
-		base = 6
-	}
+	// BTST Dn,#imm takes 10 clocks (p p 2K); Table 8-8 gives 4 + EA (8).
+	imm := mode == 7 && reg == 4
 	return func(c *CPU) {
 		bitNum := c.reg.D[dn] & 7
 		val := read(c, sizeByte)
@@ -75,7 +88,9 @@ func makeBTSTdyn(dn, mode, reg uint16) opFunc {
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.cycles += base + eaBase
+		if imm {
+			c.finishIdle(2)
+		}
 	}
 }
 
@@ -88,11 +103,10 @@ func makeBTSTstatic(mode, reg uint16) opFunc {
 			} else {
 				c.reg.SR &^= flagZ
 			}
-			c.cycles += 10
+			c.finishIdle(2)
 		}
 	}
 	read := makeEARead(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
 	return func(c *CPU) {
 		bitNum := uint32(c.fetchPC()&0xFF) & 7
 		val := read(c, sizeByte)
@@ -101,7 +115,6 @@ func makeBTSTstatic(mode, reg uint16) opFunc {
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.cycles += 8 + eaBase
 	}
 }
 
@@ -147,27 +160,20 @@ func makeBCHGdyn(dn, mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] ^= mask
-			if bitNum < 16 {
-				c.cycles += 6
-			} else {
-				c.cycles += 8
-			}
+			c.finishIdle(bitRegIdle(bitNum, false))
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		bitNum := c.reg.D[dn] & 7
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		mask := uint32(1) << bitNum
 		if val&mask == 0 {
 			c.reg.SR |= flagZ
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.writeBus(sizeByte, a, val^mask)
-		c.cycles += 8 + eaBase
+		c.writeBackRMW(sizeByte, a, val^mask)
 	}
 }
 
@@ -182,29 +188,22 @@ func makeBCHGstatic(mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] ^= mask
-			// Table 8-8 gives 12 as a maximum; the SST corpus has 10 for
-			// a bit number below 16, as for the dynamic form.
-			if bitNum < 16 {
-				c.cycles += 10
-			} else {
-				c.cycles += 12
-			}
+			// A bit number below 16 takes 10, as for the dynamic form
+			// (Table 8-8 gives 12 as a maximum).
+			c.finishIdle(bitRegIdle(bitNum, false))
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		bitNum := uint32(c.fetchPC()&0xFF) & 7
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		mask := uint32(1) << bitNum
 		if val&mask == 0 {
 			c.reg.SR |= flagZ
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.writeBus(sizeByte, a, val^mask)
-		c.cycles += 12 + eaBase
+		c.writeBackRMW(sizeByte, a, val^mask)
 	}
 }
 
@@ -250,27 +249,20 @@ func makeBCLRdyn(dn, mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] &^= mask
-			if bitNum < 16 {
-				c.cycles += 8
-			} else {
-				c.cycles += 10
-			}
+			c.finishIdle(bitRegIdle(bitNum, true))
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		bitNum := c.reg.D[dn] & 7
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		mask := uint32(1) << bitNum
 		if val&mask == 0 {
 			c.reg.SR |= flagZ
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.writeBus(sizeByte, a, val&^mask)
-		c.cycles += 8 + eaBase
+		c.writeBackRMW(sizeByte, a, val&^mask)
 	}
 }
 
@@ -285,29 +277,22 @@ func makeBCLRstatic(mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] &^= mask
-			// Table 8-8 gives 14 as a maximum; the SST corpus has 12 for
-			// a bit number below 16, as for the dynamic form.
-			if bitNum < 16 {
-				c.cycles += 12
-			} else {
-				c.cycles += 14
-			}
+			// A bit number below 16 takes 12, as for the dynamic form
+			// (Table 8-8 gives 14 as a maximum).
+			c.finishIdle(bitRegIdle(bitNum, true))
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		bitNum := uint32(c.fetchPC()&0xFF) & 7
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		mask := uint32(1) << bitNum
 		if val&mask == 0 {
 			c.reg.SR |= flagZ
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.writeBus(sizeByte, a, val&^mask)
-		c.cycles += 12 + eaBase
+		c.writeBackRMW(sizeByte, a, val&^mask)
 	}
 }
 
@@ -353,27 +338,20 @@ func makeBSETdyn(dn, mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] |= mask
-			if bitNum < 16 {
-				c.cycles += 6
-			} else {
-				c.cycles += 8
-			}
+			c.finishIdle(bitRegIdle(bitNum, false))
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		bitNum := c.reg.D[dn] & 7
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		mask := uint32(1) << bitNum
 		if val&mask == 0 {
 			c.reg.SR |= flagZ
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.writeBus(sizeByte, a, val|mask)
-		c.cycles += 8 + eaBase
+		c.writeBackRMW(sizeByte, a, val|mask)
 	}
 }
 
@@ -388,28 +366,21 @@ func makeBSETstatic(mode, reg uint16) opFunc {
 				c.reg.SR &^= flagZ
 			}
 			c.reg.D[reg] |= mask
-			// Table 8-8 gives 12 as a maximum; the SST corpus has 10 for
-			// a bit number below 16, as for the dynamic form.
-			if bitNum < 16 {
-				c.cycles += 10
-			} else {
-				c.cycles += 12
-			}
+			// A bit number below 16 takes 10, as for the dynamic form
+			// (Table 8-8 gives 12 as a maximum).
+			c.finishIdle(bitRegIdle(bitNum, false))
 		}
 	}
-	addr := makeEAMemAddr(mode, reg)
-	eaBase, _ := eaFetchConst(mode, reg)
+	rmw := makeEARMW(mode, reg)
 	return func(c *CPU) {
 		bitNum := uint32(c.fetchPC()&0xFF) & 7
-		a := addr(c, sizeByte)
-		val := c.readBus(sizeByte, a)
+		a, val := rmw(c, sizeByte)
 		mask := uint32(1) << bitNum
 		if val&mask == 0 {
 			c.reg.SR |= flagZ
 		} else {
 			c.reg.SR &^= flagZ
 		}
-		c.writeBus(sizeByte, a, val|mask)
-		c.cycles += 12 + eaBase
+		c.writeBackRMW(sizeByte, a, val|mask)
 	}
 }
