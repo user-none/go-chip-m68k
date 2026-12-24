@@ -2,6 +2,48 @@ package m68k
 
 import "testing"
 
+// TestMOVE_AnSource checks that An is a valid MOVE source for word and long
+// but not for byte, where every opcode takes the illegal instruction exception.
+func TestMOVE_AnSource(t *testing.T) {
+	const pc, handler, ssp = 0x1000, 0x2000, 0x10000
+
+	bus := &testBus{}
+	cpu := &CPU{bus: bus}
+	bus.Write32(vecIllegalInstruction*4, handler)
+
+	for dst := uint16(0); dst < 64; dst++ {
+		for an := uint16(0); an < 8; an++ {
+			op := 0x1000 | dst<<6 | 1<<3 | an
+			writeWord(bus, pc, op)
+			cpu.SetState(Registers{PC: pc, SR: 0x2700, SSP: ssp})
+			cpu.Step()
+			if got := cpu.Registers().PC; got != handler {
+				t.Errorf("$%04X: PC = $%06X, want the illegal instruction handler", op, got)
+				continue
+			}
+			if got := bus.Read32(ssp - 4); got != pc {
+				t.Errorf("$%04X: stacked PC = $%06X, want $%06X", op, got, pc)
+			}
+		}
+	}
+
+	// MOVE.W A0,D0 and MOVE.L A0,D0.
+	for _, tt := range []struct {
+		op   uint16
+		want uint32
+	}{
+		{0x3008, 0xFFFF5678},
+		{0x2008, 0x12345678},
+	} {
+		writeWord(bus, pc, tt.op)
+		cpu.SetState(Registers{D: [8]uint32{0xFFFFFFFF}, A: [8]uint32{0x12345678}, PC: pc, SR: 0x2700, SSP: ssp})
+		cpu.Step()
+		if got := cpu.Registers().D[0]; got != tt.want {
+			t.Errorf("$%04X: D0 = $%08X, want $%08X", tt.op, got, tt.want)
+		}
+	}
+}
+
 func TestMOVE_B(t *testing.T) {
 	tests := []struct {
 		name string

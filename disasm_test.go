@@ -119,6 +119,7 @@ func TestDisassemble(t *testing.T) {
 		{"line-F illegal", 0x1000, []uint16{0xF123}, "DC.W $F123", 2},
 		{"68020 bitfield illegal", 0x1000, []uint16{0xE8C0}, "DC.W $E8C0", 2},
 		{"ea mode 7 reg 5 illegal", 0x1000, []uint16{0x4A7D}, "DC.W $4A7D", 2},
+		{"MOVE.B An source illegal", 0x1000, []uint16{0x1008}, "DC.W $1008", 2},
 	}
 
 	for _, tc := range cases {

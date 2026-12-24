@@ -30,6 +30,10 @@ func registerMOVE() {
 					continue
 				}
 				for srcMode := uint16(0); srcMode < 8; srcMode++ {
+					// Source cannot be An direct (mode 1) for a byte move
+					if srcMode == 1 && szBits == 0x1000 {
+						continue
+					}
 					for srcReg := uint16(0); srcReg < 8; srcReg++ {
 						if srcMode == 7 && srcReg > 4 {
 							continue
