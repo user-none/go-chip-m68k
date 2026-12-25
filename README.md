@@ -144,6 +144,17 @@ cannot be rebuilt without memory.
 Pass `nil` for `vector` to use auto-vectoring. A higher priority level replaces
 a pending lower-level interrupt. Level 7 is non-maskable.
 
+### Disassembly
+
+| Function | Description |
+|---|---|
+| `Disassemble(pc uint32, fetch func(addr uint32) uint16) (string, uint32)` | Decode the instruction at `pc`, return its text and length in bytes |
+
+Instruction words are read through `fetch`, so no CPU or `Bus` is needed. The
+text is in Motorola syntax, with branch targets and PC-relative operands
+resolved to absolute addresses. Opcodes the CPU treats as illegal decode as
+`DC.W $XXXX` with length 2, except `$4AFC`, which decodes as `ILLEGAL`.
+
 ### Types
 
 ```go
@@ -156,6 +167,31 @@ type Registers struct {
     SSP uint32     // Supervisor stack pointer (shadowed)
     IR  uint16     // Instruction register
 }
+```
+
+## m68kdisasm
+
+A command line disassembler for flat binary files, built on `Disassemble`. It
+prints one line per instruction: address, raw instruction words, text. An
+instruction truncated by the end of the file is printed as `DC.W` lines, one
+per remaining word.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-file` | (required) | Path to the binary to disassemble |
+| `-base` | `0` | Hex base address the file is mapped at; the base plus the file size must stay within the 24-bit address space |
+| `-addr` | (required unless `-all`) | Hex start address (`$`, `0x`, or bare hex) |
+| `-count` | `20` | Number of instructions to disassemble |
+| `-all` | false | Disassemble from `-addr` (default `-base`) to the end of the file |
+
+The file length must be even, since instructions are word-aligned.
+
+```
+# 30 instructions starting at 0x1000
+go run ./cmd/m68kdisasm -file program.bin -addr 0x1000 -count 30
+
+# Whole file
+go run ./cmd/m68kdisasm -file program.bin -all
 ```
 
 ## Instruction Set
