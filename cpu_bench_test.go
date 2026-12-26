@@ -167,6 +167,23 @@ var benchGroups = []struct {
 		0x4E71, // NOP (skipped)
 		0x4E75, // RTS
 	}},
+	// D0.W steps through all 65536 values in a scrambled order, so the
+	// condition codes do not settle into a short repeating pattern.
+	{"RandomData", []uint16{
+		0x41F9, 0x0000, 0x8000, // LEA     $8000.L,A0
+		0xC0FC, 0x6255, // MULU    #$6255,D0
+		0x0680, 0x0000, 0x3619, // ADDI.L  #$00003619,D0
+		0x2200, // MOVE.L  D0,D1
+		0x3600, // MOVE.W  D0,D3
+		0xB150, // EOR.W   D0,(A0)
+		0x4650, // NOT.W   (A0)
+		0x4A40, // TST.W   D0
+		0x1400, // MOVE.B  D0,D2
+		0xD840, // ADD.W   D0,D4
+		0x9A80, // SUB.L   D0,D5
+		0xB840, // CMP.W   D0,D4
+		0x60DC, // BRA.S   $1000
+	}},
 }
 
 // BenchmarkStepGroup measures one instruction per iteration, averaged over
