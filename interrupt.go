@@ -1,12 +1,9 @@
 package m68k
 
-// checkInterrupt tests whether a pending interrupt should be serviced
-// and processes it if so. Called at the start of each Step.
+// checkInterrupt tests whether the pending interrupt should be serviced
+// and processes it if so. Called at the start of each Step that has one
+// pending (pendingIPL is not 0).
 func (c *CPU) checkInterrupt() {
-	if c.pendingIPL == 0 {
-		return
-	}
-
 	mask := uint8((c.reg.SR >> 8) & 7)
 
 	// Level 7 is non-maskable; all others must exceed the current mask

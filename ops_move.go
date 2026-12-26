@@ -1,5 +1,7 @@
 package m68k
 
+import "math/bits"
+
 func init() {
 	registerMOVE()
 	registerMOVEA()
@@ -367,7 +369,9 @@ func (c *CPU) movemReg(i int) *uint32 {
 // word is sign extended; (An)+ sets An to the address after the last
 // register; the PC relative modes read program space. An address error
 // (the first access: every address has the same parity) stacks the
-// prefetch address after the EA and leaves every register unchanged.
+// prefetch address after the EA and leaves every register unchanged. The
+// shared parity lets one check, made through read16 or write16 to raise the
+// fault, cover the list; the transfers then make their bus cycles directly.
 func makeMOVEM(dir, mode, reg uint16) opFunc {
 	var ea eaAddrFunc
 	if mode != 3 && mode != 4 {
@@ -384,10 +388,20 @@ func makeMOVEM(dir, mode, reg uint16) opFunc {
 		if mode == 4 {
 			c.faultPC = c.au
 			addr := c.reg.A[reg]
-			for i := 0; i < 16; i++ {
-				if mask&(1<<uint(i)) != 0 {
-					addr -= uint32(sz)
-					c.writeBusLowFirst(sz, addr, *c.movemReg(15 - i))
+			fc := c.fcData()
+			if addr&1 != 0 && mask != 0 {
+				c.write16(addr-2, 0, fc)
+			}
+			c.fc = fc
+			for ; mask != 0; mask &= mask - 1 {
+				val := *c.movemReg(15 - bits.TrailingZeros16(mask))
+				addr -= 2
+				c.bus.Write16(addr&0xFFFFFF, uint16(val))
+				c.cycles += busCycleClocks
+				if sz == sizeLong {
+					addr -= 2
+					c.bus.Write16(addr&0xFFFFFF, uint16(val>>16))
+					c.cycles += busCycleClocks
 				}
 			}
 			c.reg.A[reg] = addr
@@ -399,30 +413,45 @@ func makeMOVEM(dir, mode, reg uint16) opFunc {
 			addr = ea(c, sz)
 		}
 		c.faultPC = c.au
+		fc := c.fcData()
 
 		if dir == 0 {
-			for i := 0; i < 16; i++ {
-				if mask&(1<<uint(i)) != 0 {
-					c.writeBus(sz, addr, *c.movemReg(i))
-					addr += uint32(sz)
+			if addr&1 != 0 && mask != 0 {
+				c.write16(addr, 0, fc)
+			}
+			c.fc = fc
+			for ; mask != 0; mask &= mask - 1 {
+				val := *c.movemReg(bits.TrailingZeros16(mask))
+				if sz == sizeLong {
+					c.bus.Write16(addr&0xFFFFFF, uint16(val>>16))
+					c.cycles += busCycleClocks
+					addr += 2
 				}
+				c.bus.Write16(addr&0xFFFFFF, uint16(val))
+				c.cycles += busCycleClocks
+				addr += 2
 			}
 			return
 		}
 
-		fc := c.fcData()
 		if pcRel {
 			fc = c.fcProgram()
 		}
-		for i := 0; i < 16; i++ {
-			if mask&(1<<uint(i)) != 0 {
-				val := c.readSpace(sz, addr, fc)
-				if sz == sizeWord {
-					val = uint32(int32(int16(val)))
-				}
-				*c.movemReg(i) = val
-				addr += uint32(sz)
+		if addr&1 != 0 {
+			c.read16(addr, fc, false)
+		}
+		c.fc = fc
+		for ; mask != 0; mask &= mask - 1 {
+			w := c.bus.Read16(addr & 0xFFFFFF)
+			c.cycles += busCycleClocks
+			addr += 2
+			val := uint32(int32(int16(w)))
+			if sz == sizeLong {
+				val = uint32(w)<<16 | uint32(c.bus.Read16(addr&0xFFFFFF))
+				c.cycles += busCycleClocks
+				addr += 2
 			}
+			*c.movemReg(bits.TrailingZeros16(mask)) = val
 		}
 		c.read16(addr, fc, false)
 		if mode == 3 {

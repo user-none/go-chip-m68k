@@ -153,11 +153,20 @@ func (c *CPU) fetchPCLong() uint32 {
 	return uint32(hi)<<16 | uint32(lo)
 }
 
-// refill reads the word at au into irc.
+// refill reads the word at au into irc. Every instruction runs it, so the
+// bus cycle is made here rather than through read16, which is left the odd
+// address case.
 func (c *CPU) refill() {
-	c.irc = c.read16(c.au, c.fcProgram(), true)
-	c.au += 2
-	c.reg.PC = c.au - 2
+	au := c.au
+	fc := c.fcProgram()
+	if au&1 != 0 {
+		c.read16(au, fc, true)
+	}
+	c.fc = fc
+	c.irc = c.bus.Read16(au & 0xFFFFFF)
+	c.cycles += busCycleClocks
+	c.au = au + 2
+	c.reg.PC = au
 }
 
 // prefetchNext is the final prefetch of an instruction: the next
@@ -188,8 +197,12 @@ func (c *CPU) loadQueue(pc uint32) {
 }
 
 // recoverFault turns an address error raised during an instruction into
-// the address error exception. Any other panic is passed on.
-func (c *CPU) recoverFault() {
+// the address error exception. Any other panic is passed on. done is set
+// when the instruction completed, which leaves nothing to recover.
+func (c *CPU) recoverFault(done *bool) {
+	if *done {
+		return
+	}
 	r := recover()
 	if r == nil {
 		return

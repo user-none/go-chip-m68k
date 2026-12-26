@@ -1206,3 +1206,164 @@ func TestAddCycles(t *testing.T) {
 		t.Errorf("AddCycles(100): got delta %d, want 100", after-before)
 	}
 }
+
+// panicBus is a testBus whose reads of one address panic.
+type panicBus struct {
+	testBus
+	addr  uint32
+	value any
+}
+
+func (b *panicBus) Read16(addr uint32) uint16 {
+	if addr == b.addr {
+		panic(b.value)
+	}
+	return b.testBus.Read16(addr)
+}
+
+// TestBusPanic verifies that a panic raised by the bus is passed on by
+// Step and is not taken as an address error.
+func TestBusPanic(t *testing.T) {
+	tests := []struct {
+		name string
+		addr uint32
+	}{
+		{"data read", 0x8000},
+		{"prefetch", 0x1004},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bus := &panicBus{addr: tt.addr, value: "bus failure"}
+			bus.Write16(0x1000, 0x3010) // MOVE.W (A0),D0
+			bus.Write16(0x1002, 0x4E71) // NOP
+			cpu := &CPU{bus: bus}
+			cpu.SetState(Registers{PC: 0x1000, SR: 0x2700, SSP: 0x10000, A: [8]uint32{0x8000}})
+
+			defer func() {
+				if r := recover(); r != "bus failure" {
+					t.Errorf("recovered %v, want the bus panic value", r)
+				}
+				if cpu.Halted() {
+					t.Error("CPU halted")
+				}
+			}()
+			cpu.Step()
+			t.Error("Step returned, want a panic")
+		})
+	}
+}
+
+// TestOddPCPrefetch verifies that a prefetch from an odd address, reached
+// by setting an odd PC, takes the address error exception and is marked as
+// an instruction fetch in the stacked status word.
+func TestOddPCPrefetch(t *testing.T) {
+	bus := &testBus{}
+	bus.Write16(0x1001, 0x4E71) // NOP
+	bus.Write32(vecAddressError*4, 0x3000)
+	cpu := &CPU{bus: bus}
+	cpu.SetState(Registers{PC: 0x1001, SR: 0x2700, SSP: 0x10000})
+	cycles := cpu.Step()
+
+	if cpu.Halted() {
+		t.Fatal("CPU halted")
+	}
+	if pc := cpu.PC(); pc != 0x3000 {
+		t.Errorf("PC = 0x%06X, want handler 0x003000", pc)
+	}
+	sp := uint32(0x10000 - 14)
+	if status := bus.Read16(sp) & 0x1F; status != 0x1E {
+		t.Errorf("stacked status = 0x%02X, want 0x1E", status)
+	}
+	if addr := bus.Read32(sp + 2); addr != 0x1005 {
+		t.Errorf("stacked access address = 0x%08X, want 0x00001005", addr)
+	}
+	if cycles != 58 {
+		t.Errorf("cycles = %d, want 58", cycles)
+	}
+}
+
+// TestMOVEMEdges covers register lists and addresses that the recorded
+// MOVEM cases do not single out.
+func TestMOVEMEdges(t *testing.T) {
+	newCPU := func(op, mask uint16, a0 uint32) (*CPU, *testBus) {
+		bus := &testBus{}
+		bus.Write16(0x1000, op)
+		bus.Write16(0x1002, mask)
+		bus.Write32(vecAddressError*4, 0x3000)
+		cpu := &CPU{bus: bus}
+		cpu.SetState(Registers{
+			D:  [8]uint32{1, 2, 3, 4, 5, 6, 7, 8},
+			A:  [8]uint32{a0, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16},
+			PC: 0x1000, SR: 0x2700, SSP: 0x10000,
+		})
+		return cpu, bus
+	}
+
+	empty := []struct {
+		name   string
+		op     uint16
+		cycles int
+	}{
+		{"MOVEM.W (A0)+,none", 0x4C98, 12},
+		{"MOVEM.L (A0)+,none", 0x4CD8, 12},
+		{"MOVEM.W none,-(A0)", 0x48A0, 8},
+		{"MOVEM.L none,-(A0)", 0x48E0, 8},
+		{"MOVEM.L none,(A0)", 0x48D0, 8},
+	}
+	for _, tt := range empty {
+		t.Run(tt.name, func(t *testing.T) {
+			cpu, _ := newCPU(tt.op, 0, 0x8000)
+			before := cpu.Registers()
+			if cycles := cpu.Step(); cycles != tt.cycles {
+				t.Errorf("cycles = %d, want %d", cycles, tt.cycles)
+			}
+			after := cpu.Registers()
+			if after.D != before.D || after.A != before.A {
+				t.Errorf("registers changed: %+v, want %+v", after, before)
+			}
+		})
+	}
+
+	odd := []struct {
+		name string
+		op   uint16
+	}{
+		{"MOVEM.W (A0)+,all", 0x4C98},
+		{"MOVEM.L (A0)+,all", 0x4CD8},
+		{"MOVEM.W all,-(A0)", 0x48A0},
+		{"MOVEM.L all,-(A0)", 0x48E0},
+	}
+	for _, tt := range odd {
+		t.Run(tt.name+" odd address", func(t *testing.T) {
+			cpu, _ := newCPU(tt.op, 0xFFFF, 0x8001)
+			before := cpu.Registers()
+			cpu.Step()
+			after := cpu.Registers()
+			if after.PC != 0x3000 {
+				t.Errorf("PC = 0x%06X, want handler 0x003000", after.PC)
+			}
+			before.A[7] -= 14
+			if after.D != before.D || after.A != before.A {
+				t.Errorf("registers changed: %+v, want %+v", after, before)
+			}
+		})
+	}
+
+	t.Run("long list order", func(t *testing.T) {
+		cpu, bus := newCPU(0x48E0, 0xFFFF, 0x8000)
+		before := cpu.Registers()
+		cpu.Step()
+		for i := range 16 {
+			want := before.A[i&7]
+			if i < 8 {
+				want = before.D[i]
+			}
+			if got := bus.Read32(0x8000 - 64 + uint32(i)*4); got != want {
+				t.Errorf("stored register %d = 0x%08X, want 0x%08X", i, got, want)
+			}
+		}
+		if a0 := cpu.Registers().A[0]; a0 != 0x8000-64 {
+			t.Errorf("A0 = 0x%08X, want 0x%08X", a0, 0x8000-64)
+		}
+	})
+}

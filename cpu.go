@@ -133,15 +133,21 @@ func (c *CPU) Step() int {
 // error aborts the instruction at the faulting access and is taken as an
 // exception by recoverFault.
 func (c *CPU) run() {
-	defer c.recoverFault()
+	done := false
+	defer c.recoverFault(&done)
 
 	if c.stopped {
 		c.cycles += 4
-		c.checkInterrupt()
+		if c.pendingIPL != 0 {
+			c.checkInterrupt()
+		}
+		done = true
 		return
 	}
 
-	c.checkInterrupt()
+	if c.pendingIPL != 0 {
+		c.checkInterrupt()
+	}
 
 	// The instruction word is at the head of the queue; the queue's next
 	// word is at PC+2.
@@ -174,6 +180,7 @@ func (c *CPU) run() {
 		// interrupt returns to, is at au.
 		c.reg.PC = c.au
 	}
+	done = true
 }
 
 // StepCycles executes a single instruction within the given cycle budget.
