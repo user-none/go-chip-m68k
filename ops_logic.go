@@ -407,7 +407,7 @@ func registerShifts() {
 					for typ := uint16(0); typ < 4; typ++ {
 						for dreg := uint16(0); dreg < 8; dreg++ {
 							opcode := 0xE000 | cnt<<9 | dir<<8 | szBits<<6 | ir<<5 | typ<<3 | dreg
-							opcodeTable[opcode] = opShiftReg
+							opcodeTable[opcode] = makeShiftReg(cnt, sizeEncoding(szBits), ir, dreg, typ, dir)
 						}
 					}
 				}
@@ -424,200 +424,167 @@ func registerShifts() {
 						continue
 					}
 					opcode := 0xE0C0 | typ<<9 | dir<<8 | mode<<3 | reg
-					opcodeTable[opcode] = makeShiftMem(mode, reg)
+					opcodeTable[opcode] = makeShiftMem(mode, reg, typ, dir)
 				}
 			}
 		}
 	}
 }
 
-func opShiftReg(c *CPU) {
-	cnt := (c.ir >> 9) & 7
-	dir := (c.ir >> 8) & 1 // 0=right, 1=left
-	sz := sizeEncoding((c.ir >> 6) & 3)
-	ir := (c.ir >> 5) & 1
-	typ := (c.ir >> 3) & 3
-	dreg := c.ir & 7
+// shiftFunc shifts or rotates val, which is bits wide with the bits above
+// it clear, by count (0 to 63). It returns the result and sr with the
+// condition codes updated. Except for the rotates through X, a count of 0
+// is not valid.
+type shiftFunc func(val, count, bits uint32, sr uint16) (uint32, uint16)
 
-	var count uint32
-	if ir != 0 {
-		count = c.reg.D[cnt] & 63
-	} else {
-		count = uint32(cnt)
-		if count == 0 {
-			count = 8
-		}
-	}
+// shiftFuncs is indexed by the type and direction fields of the opcode.
+var shiftFuncs = [4][2]shiftFunc{
+	{shiftASR, shiftASL},
+	{shiftLSR, shiftLSL},
+	{shiftROXR, shiftROXL},
+	{shiftROR, shiftROL},
+}
 
-	val := c.reg.D[dreg] & sz.Mask()
-	result := doShift(c, val, count, dir, typ, sz)
-
-	c.setDn(dreg, sz, result)
+func makeShiftReg(cnt uint16, sz size, ir, dreg, typ, dir uint16) opFunc {
+	shift := shiftFuncs[typ][dir]
+	bits := sz.Bits()
+	mask := sz.Mask()
 
 	// Final prefetch, then 2 internal clocks per bit shifted plus 2 (4 for
 	// a long).
-	n := 2 + 2*uint64(count)
+	idle := uint64(2)
 	if sz == sizeLong {
-		n += 2
+		idle = 4
 	}
-	c.finishIdle(n)
+
+	if ir == 0 {
+		count := uint32(cnt)
+		if count == 0 {
+			count = 8
+		}
+		idle += 2 * uint64(count)
+		return func(c *CPU) {
+			d := c.reg.D[dreg]
+			result, sr := shift(d&mask, count, bits, c.reg.SR)
+			c.reg.SR = sr
+			c.reg.D[dreg] = d&^mask | result
+			c.finishIdle(idle)
+		}
+	}
+
+	rox := typ == 2
+	return func(c *CPU) {
+		count := c.reg.D[cnt] & 63
+		d := c.reg.D[dreg]
+		if count == 0 && !rox {
+			// X is not affected and C is cleared.
+			c.setFlagsLogical(d, sz)
+		} else {
+			result, sr := shift(d&mask, count, bits, c.reg.SR)
+			c.reg.SR = sr
+			c.reg.D[dreg] = d&^mask | result
+		}
+		c.finishIdle(idle + 2*uint64(count))
+	}
 }
 
-func makeShiftMem(mode, reg uint16) opFunc {
+func makeShiftMem(mode, reg, typ, dir uint16) opFunc {
 	rmw := makeEARMW(mode, reg)
+	shift := shiftFuncs[typ][dir]
 	return func(c *CPU) {
-		dir := (c.ir >> 8) & 1
-		typ := (c.ir >> 9) & 3
 		a, val := rmw(c, sizeWord)
-		result := doShift(c, val, 1, dir, typ, sizeWord)
+		result, sr := shift(val, 1, 16, c.reg.SR)
+		c.reg.SR = sr
 		c.writeBackRMW(sizeWord, a, result)
 	}
 }
 
-// doShift performs the actual shift/rotate operation.
-func doShift(c *CPU, val, count uint32, dir, typ uint16, sz size) uint32 {
-	msb := sz.MSB()
-	mask := sz.Mask()
+// lowMask returns a mask of the low bits bits (1 to 32).
+func lowMask(bits uint32) uint32 {
+	return 0xFFFFFFFF >> ((32 - bits) & 31)
+}
 
-	if count == 0 {
-		c.setFlagsLogical(val, sz)
-		if typ == 2 {
-			// ROXL/ROXR: C = X when count is 0
-			if c.reg.SR&flagX != 0 {
-				c.reg.SR |= flagC
-			}
-		}
-		return val
+// shiftNZ returns sr with N and Z set from result, V and C clear.
+func shiftNZ(result, bits uint32, sr uint16) uint16 {
+	sr &^= flagN | flagZ | flagV | flagC
+	if result == 0 {
+		sr |= flagZ
 	}
-
-	var result uint32
-
-	switch typ {
-	case 0: // Arithmetic shift (AS)
-		if dir == 1 { // ASL
-			result = val
-			c.reg.SR &^= flagV
-			for i := uint32(0); i < count; i++ {
-				msbit := result & msb
-				result = (result << 1) & mask
-				if result&msb != msbit {
-					c.reg.SR |= flagV
-				}
-			}
-			lastOut := (val >> (sz.Bits() - count)) & 1
-			if lastOut != 0 {
-				c.reg.SR |= flagC | flagX
-			} else {
-				c.reg.SR &^= flagC | flagX
-			}
-		} else { // ASR
-			sign := val & msb
-			result = val
-			for i := uint32(0); i < count; i++ {
-				result = (result >> 1) | sign
-			}
-			result &= mask
-			var lastOut uint32
-			if count >= sz.Bits() {
-				lastOut = (val >> (sz.Bits() - 1)) & 1 // sign bit
-			} else {
-				lastOut = (val >> (count - 1)) & 1
-			}
-			if lastOut != 0 {
-				c.reg.SR |= flagC | flagX
-			} else {
-				c.reg.SR &^= flagC | flagX
-			}
-			c.reg.SR &^= flagV
-		}
-
-	case 1: // Logical shift (LS)
-		if dir == 1 { // LSL
-			result = (val << count) & mask
-			lastOut := (val >> (sz.Bits() - count)) & 1
-			if lastOut != 0 {
-				c.reg.SR |= flagC | flagX
-			} else {
-				c.reg.SR &^= flagC | flagX
-			}
-		} else { // LSR
-			result = (val & mask) >> count
-			lastOut := (val >> (count - 1)) & 1
-			if lastOut != 0 {
-				c.reg.SR |= flagC | flagX
-			} else {
-				c.reg.SR &^= flagC | flagX
-			}
-		}
-		c.reg.SR &^= flagV
-
-	case 2: // Rotate through extend (ROX)
-		bits := sz.Bits()
-		if dir == 1 { // ROXL
-			result = val
-			for i := uint32(0); i < count; i++ {
-				x := uint32(0)
-				if c.reg.SR&flagX != 0 {
-					x = 1
-				}
-				if result&msb != 0 {
-					c.reg.SR |= flagX | flagC
-				} else {
-					c.reg.SR &^= flagX | flagC
-				}
-				result = ((result << 1) | x) & mask
-			}
-		} else { // ROXR
-			result = val
-			for i := uint32(0); i < count; i++ {
-				x := uint32(0)
-				if c.reg.SR&flagX != 0 {
-					x = 1
-				}
-				if result&1 != 0 {
-					c.reg.SR |= flagX | flagC
-				} else {
-					c.reg.SR &^= flagX | flagC
-				}
-				result = (result >> 1) | (x << (bits - 1))
-			}
-			result &= mask
-		}
-		c.reg.SR &^= flagV
-
-	case 3: // Rotate (RO)
-		bits := sz.Bits()
-		if dir == 1 { // ROL
-			shift := count % bits
-			result = ((val << shift) | (val >> (bits - shift))) & mask
-		} else { // ROR
-			shift := count % bits
-			result = ((val >> shift) | (val << (bits - shift))) & mask
-		}
-		if dir == 1 {
-			if result&1 != 0 {
-				c.reg.SR |= flagC
-			} else {
-				c.reg.SR &^= flagC
-			}
-		} else {
-			if result&msb != 0 {
-				c.reg.SR |= flagC
-			} else {
-				c.reg.SR &^= flagC
-			}
-		}
-		c.reg.SR &^= flagV
+	if result>>((bits-1)&31) != 0 {
+		sr |= flagN
 	}
+	return sr
+}
 
-	// Set N and Z
-	c.reg.SR &^= flagN | flagZ
-	if result&msb != 0 {
-		c.reg.SR |= flagN
-	}
-	if result&mask == 0 {
-		c.reg.SR |= flagZ
-	}
+// shiftNZXC is shiftNZ with X and C also set from carry, the last bit
+// shifted out (0 or 1).
+func shiftNZXC(result, bits, carry uint32, sr uint16) uint16 {
+	return shiftNZ(result, bits, sr)&^flagX | uint16(carry)*(flagX|flagC)
+}
 
-	return result
+func shiftASL(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	result, sr := shiftLSL(val, count, bits, sr)
+	// V is set if the sign changed at any point: with the operand at the
+	// top of 64 bits, shifting back then does not restore it.
+	v := int64(uint64(val) << ((64 - bits) & 63))
+	if v<<(count&63)>>(count&63) != v {
+		sr |= flagV
+	}
+	return result, sr
+}
+
+func shiftASR(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	// Sign extend, leaving a bit below the operand for the last bit out.
+	up := (64 - bits) & 63
+	v := int64(uint64(val)<<up) >> (up - 1) >> (count & 63)
+	result := uint32(v>>1) & lowMask(bits)
+	return result, shiftNZXC(result, bits, uint32(v)&1, sr)
+}
+
+func shiftLSL(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	// The last bit out is the one above the operand.
+	v := uint64(val) << (count & 63)
+	result := uint32(v) & lowMask(bits)
+	return result, shiftNZXC(result, bits, uint32(v>>(bits&63))&1, sr)
+}
+
+func shiftLSR(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	// Leave a bit below the operand for the last bit out.
+	v := uint64(val) << 1 >> (count & 63)
+	result := uint32(v >> 1)
+	return result, shiftNZXC(result, bits, uint32(v)&1, sr)
+}
+
+// rotateX rotates the value formed by X above val, bits+1 wide, left by
+// count (0 to bits+1). The new X is also copied to C.
+func rotateX(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	v := uint64(val)
+	if sr&flagX != 0 {
+		v |= 1 << (bits & 63)
+	}
+	v = v<<(count&63) | v>>((bits+1-count)&63)
+	result := uint32(v) & lowMask(bits)
+	return result, shiftNZXC(result, bits, uint32(v>>(bits&63))&1, sr)
+}
+
+func shiftROXL(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	return rotateX(val, count%(bits+1), bits, sr)
+}
+
+func shiftROXR(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	return rotateX(val, bits+1-count%(bits+1), bits, sr)
+}
+
+func shiftROL(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	n := count & (bits - 1)
+	v := uint64(val)
+	result := uint32(v<<n|v>>(bits-n)) & lowMask(bits)
+	return result, shiftNZ(result, bits, sr) | uint16(result&1)*flagC
+}
+
+func shiftROR(val, count, bits uint32, sr uint16) (uint32, uint16) {
+	n := count & (bits - 1)
+	v := uint64(val)
+	result := uint32(v>>n|v<<(bits-n)) & lowMask(bits)
+	return result, shiftNZ(result, bits, sr) | uint16(result>>((bits-1)&31))*flagC
 }

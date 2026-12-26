@@ -12862,3 +12862,160 @@ func TestROXR_L(t *testing.T) {
 		})
 	}
 }
+
+// shiftByBits is a model of the shifts and rotates that moves one bit at a
+// time. typ and left are the opcode fields. It returns the result and the
+// condition codes.
+func shiftByBits(typ uint16, left bool, val, count, bits uint32, ccr uint16) (uint32, uint16) {
+	top := uint32(1) << (bits - 1)
+	mask := top | (top - 1)
+	x := ccr&flagX != 0
+	carry := typ == 2 && x
+	overflow := false
+	for range count {
+		msb := val&top != 0
+		lsb := val&1 != 0
+		out, in := lsb, false
+		if left {
+			out = msb
+		}
+		switch typ {
+		case 0:
+			in = !left && msb
+		case 2:
+			in = x
+		case 3:
+			in = out
+		}
+		if left {
+			val = (val << 1) & mask
+			if in {
+				val |= 1
+			}
+		} else {
+			val >>= 1
+			if in {
+				val |= top
+			}
+		}
+		carry = out
+		if typ != 3 {
+			x = out
+		}
+		if typ == 0 && (val&top != 0) != msb {
+			overflow = true
+		}
+	}
+
+	var flags uint16
+	if x {
+		flags |= flagX
+	}
+	if val&top != 0 {
+		flags |= flagN
+	}
+	if val == 0 {
+		flags |= flagZ
+	}
+	if overflow {
+		flags |= flagV
+	}
+	if carry {
+		flags |= flagC
+	}
+	return val, flags
+}
+
+// shiftTestValues returns every byte value, or for the larger sizes the
+// values with a single run of ones, their complements, and a scrambled
+// sequence.
+func shiftTestValues(bits uint32) []uint32 {
+	var vals []uint32
+	if bits == 8 {
+		for v := range uint32(256) {
+			vals = append(vals, v)
+		}
+		return vals
+	}
+	mask := uint32(1<<bits - 1)
+	for hi := range bits + 1 {
+		for lo := range hi + 1 {
+			v := uint32(1<<hi-1) &^ uint32(1<<lo-1)
+			vals = append(vals, v, ^v&mask)
+		}
+	}
+	v := uint32(1)
+	for range 1000 {
+		v = v*0x41C64E6D + 0x3039
+		vals = append(vals, (v^v>>16)&mask)
+	}
+	return vals
+}
+
+// TestShiftByBits compares every shift and rotate, size and count, with
+// shiftByBits.
+func TestShiftByBits(t *testing.T) {
+	const high = 0xA5C396B7
+	bus := &testBus{}
+	cpu := &CPU{bus: bus}
+
+	check := func(op, typ uint16, left bool, val, count, bits uint32, ccr uint16, mem bool) {
+		mask := uint32(1<<bits - 1)
+		// N, Z, V and C start all set or all clear, so a flag that is
+		// wrongly left unchanged is found.
+		if ccr&flagX != 0 {
+			ccr |= flagN | flagZ | flagV | flagC
+		}
+		regs := Registers{PC: 0x1000, SR: 0x2700 | ccr, SSP: 0x10000}
+		cycles := 6 + 2*int(count)
+		if bits == 32 {
+			cycles += 2
+		}
+		if mem {
+			regs.A[0] = 0x2000
+			bus.Write16(0x2000, uint16(val))
+			cycles = 12
+		} else {
+			regs.D[0] = val | high&^mask
+			// Only the low 6 bits of the count register are used.
+			regs.D[1] = count | 0xFFFFFFC0
+		}
+		bus.Write16(0x1000, op)
+		cpu.SetState(regs)
+		gotCycles := cpu.Step()
+
+		want, wantCCR := shiftByBits(typ, left, val, count, bits, ccr)
+		got := cpu.reg.D[0]
+		if mem {
+			got = uint32(bus.Read16(0x2000))
+		} else {
+			want |= high &^ mask
+		}
+		if got != want || cpu.reg.SR != 0x2700|wantCCR || gotCycles != cycles {
+			t.Fatalf("op %04X val %X count %d ccr %02X: got %X SR %04X cycles %d, want %X SR %04X cycles %d",
+				op, val, count, ccr, got, cpu.reg.SR, gotCycles, want, 0x2700|wantCCR, cycles)
+		}
+	}
+
+	for szBits := range uint16(3) {
+		bits := uint32(8) << szBits
+		for _, val := range shiftTestValues(bits) {
+			for form := range uint16(16) {
+				typ := form & 3
+				dir := form >> 2 & 1
+				left := dir == 1
+				ccr := (form >> 3) * flagX
+				op := 0xE000 | dir<<8 | szBits<<6 | typ<<3
+				for count := range uint32(64) {
+					check(op|1<<9|1<<5, typ, left, val, count, bits, ccr, false)
+				}
+				for count := uint32(1); count <= 8; count++ {
+					check(op|uint16(count&7)<<9, typ, left, val, count, bits, ccr, false)
+				}
+				if bits == 16 {
+					check(0xE0D0|typ<<9|dir<<8, typ, left, val, 1, bits, ccr, true)
+				}
+			}
+		}
+	}
+}
