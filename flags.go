@@ -15,90 +15,83 @@ const (
 // setFlagsAdd sets XNZVC after an addition: result = dst + src.
 func (c *CPU) setFlagsAdd(src, dst, result uint32, sz size) {
 	msb := sz.MSB()
-	mask := sz.Mask()
-	r := result & mask
-	s := src & mask
-	d := dst & mask
+	r := result & sz.Mask()
 
-	c.reg.SR &^= flagX | flagN | flagZ | flagV | flagC
-
+	sr := c.reg.SR &^ (flagX | flagN | flagZ | flagV | flagC)
 	if r == 0 {
-		c.reg.SR |= flagZ
+		sr |= flagZ
 	}
 	if r&msb != 0 {
-		c.reg.SR |= flagN
+		sr |= flagN
 	}
 	// Overflow: both operands same sign, result different sign
-	if (s^r)&(d^r)&msb != 0 {
-		c.reg.SR |= flagV
+	if (src^r)&(dst^r)&msb != 0 {
+		sr |= flagV
 	}
-	// Carry: unsigned overflow
-	if result&(msb<<1) != 0 || (sz == sizeLong && ((s&d|(s|d)&^r)&msb != 0)) {
-		c.reg.SR |= flagC | flagX
+	// Carry out of the most significant bit
+	if (src&dst|(src|dst)&^r)&msb != 0 {
+		sr |= flagC | flagX
 	}
+	c.reg.SR = sr
 }
 
 // setFlagsSub sets XNZVC after a subtraction: result = dst - src.
 func (c *CPU) setFlagsSub(src, dst, result uint32, sz size) {
 	msb := sz.MSB()
-	mask := sz.Mask()
-	r := result & mask
-	s := src & mask
-	d := dst & mask
+	r := result & sz.Mask()
 
-	c.reg.SR &^= flagX | flagN | flagZ | flagV | flagC
-
+	sr := c.reg.SR &^ (flagX | flagN | flagZ | flagV | flagC)
 	if r == 0 {
-		c.reg.SR |= flagZ
+		sr |= flagZ
 	}
 	if r&msb != 0 {
-		c.reg.SR |= flagN
+		sr |= flagN
 	}
 	// Overflow: operands different sign, result sign differs from dst
-	if (s^d)&(r^d)&msb != 0 {
-		c.reg.SR |= flagV
+	if (src^dst)&(r^dst)&msb != 0 {
+		sr |= flagV
 	}
 	// Borrow
-	if (s&^d|r&^d|s&r)&msb != 0 {
-		c.reg.SR |= flagC | flagX
+	if (src&^dst|r&^dst|src&r)&msb != 0 {
+		sr |= flagC | flagX
 	}
+	c.reg.SR = sr
 }
 
 // setFlagsCmp sets NZVC after a comparison (subtraction without storing).
 // Does not modify the X flag.
 func (c *CPU) setFlagsCmp(src, dst, result uint32, sz size) {
 	msb := sz.MSB()
-	mask := sz.Mask()
-	r := result & mask
-	s := src & mask
-	d := dst & mask
+	r := result & sz.Mask()
 
-	c.reg.SR &^= flagN | flagZ | flagV | flagC
-
+	sr := c.reg.SR &^ (flagN | flagZ | flagV | flagC)
 	if r == 0 {
-		c.reg.SR |= flagZ
+		sr |= flagZ
 	}
 	if r&msb != 0 {
-		c.reg.SR |= flagN
+		sr |= flagN
 	}
-	if (s^d)&(r^d)&msb != 0 {
-		c.reg.SR |= flagV
+	// Overflow: operands different sign, result sign differs from dst
+	if (src^dst)&(r^dst)&msb != 0 {
+		sr |= flagV
 	}
-	if (s&^d|r&^d|s&r)&msb != 0 {
-		c.reg.SR |= flagC
+	// Borrow
+	if (src&^dst|r&^dst|src&r)&msb != 0 {
+		sr |= flagC
 	}
+	c.reg.SR = sr
 }
 
 // setFlagsLogical sets NZ, clears VC after a logical operation.
 func (c *CPU) setFlagsLogical(result uint32, sz size) {
-	c.reg.SR &^= flagN | flagZ | flagV | flagC
-
+	sr := c.reg.SR &^ (flagN | flagZ | flagV | flagC)
 	if result&sz.Mask() == 0 {
-		c.reg.SR |= flagZ
+		sr |= flagZ
 	}
 	if result&sz.MSB() != 0 {
-		c.reg.SR |= flagN
+		sr |= flagN
 	}
+	c.reg.SR = sr
 }
 
 // testCondition evaluates an MC68000 condition code (0-15).
